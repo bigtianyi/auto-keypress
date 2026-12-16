@@ -1,0 +1,434 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  PRESET_LIMITS,
+  cleanPresetName,
+  validatePresetName,
+  normalizePresetConfig,
+  sanitizePreset,
+  sanitizePresetList,
+  findPresetByName,
+  findPresetById,
+  savePreset,
+  removePreset,
+  presetConfig,
+  configSignature,
+  findMatchingPreset,
+  describePreset,
+} from '../auto-keypress/presets.js';
+import { getPresetKey } from '../auto-keypress/keymap.js';
+
+const A = () => getPresetKey('KeyA');
+const X = () => getPresetKey('KeyX');
+const ONE = () => getPresetKey('Digit1');
+
+function step(key, holdMs, gapMs) {
+  return { key, holdMs, gapMs };
+}
+
+function abConfig(repeat = 0) {
+  return {
+    steps: [step(A(), 30, 60), step(X(), 40, 70)],
+    repeatCount: repeat,
+  };
+}
+
+function seqFactory(ids) {
+  let i = 0;
+  return () => ids[Math.min(i++, ids.length - 1)];
+}
+
+test('cleanPresetName：去掉首尾空白、合并连续空白并剔除控制字符', () => {
+  assert.equal(cleanPresetName('  AB   循环  '), 'AB 循环');
+  assert.equal(cleanPresetName('A\tB\nC'), 'A B C');
+  assert.equal(cleanPresetName('a\u0000b\u001fc\u007fd'), 'a b c d');
+  assert.equal(cleanPresetName('   '), '');
+  assert.equal(cleanPresetName(null), '');
+  assert.equal(cleanPresetName(123), '');
+  assert.equal(cleanPresetName(['AB']), '');
+});
+
+test('validatePresetName：允许 1–16 个字符（按码点计数），拒绝空名与超长名', () => {
+  assert.deepEqual(validatePresetName('  AB 循环 '), { ok: true, name: 'AB 循环', error: null });
+  assert.equal(validatePresetName('一'.repeat(PRESET_LIMITS.nameMax)).ok, true);
+  assert.equal(validatePresetName('😀'.repeat(PRESET_LIMITS.nameMax)).ok, true, 'emoji 按 1 个码点计数');
+
+  const empty = validatePresetName('   \t ');
+  assert.equal(empty.ok, false);
+  assert.match(empty.error, /起个名字/);
+  assert.equal(validatePresetName(undefined).ok, false);
+
+  const tooLong = validatePresetName('一'.repeat(PRESET_LIMITS.nameMax + 1));
+  assert.equal(tooLong.ok, false);
+  assert.match(tooLong.error, /最多 16 个字符/);
+  const emojiTooLong = validatePresetName('😀'.repeat(PRESET_LIMITS.nameMax + 1));
+  assert.equal(emojiTooLong.ok, false);
+});
+
+test('savePreset：保存新预设，克隆并规范化配置，不修改入参', () => {
+  const now = 1700000000000;
+  const config = abConfig();
+  const rawSteps = config.steps;
+  const result = savePreset([], '  AB 循环  ', config, { now, idFactory: () => 'p_1' });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.replaced, false);
+  assert.equal(result.list.length, 1);
+  assert.equal(result.preset.id, 'p_1');
+  assert.equal(result.preset.name, 'AB 循环');
+  assert.equal(result.preset.createdAt, now);
+  assert.equal(result.preset.updatedAt, now);
+  assert.equal(result.preset.repeatCount, 0);
+  assert.equal(result.preset.steps.length, 2);
+  assert.equal(result.preset.steps[0].key.label, 'A');
+  assert.equal(result.preset.steps[0].holdMs, 30);
+  assert.equal(result.preset.steps[1].key.label, 'X');
+  assert.equal(result.preset.steps[1].gapMs, 70);
+  assert.deepEqual(result.list, [result.preset]);
+
+  // 预设中的按键 / 步骤与入参互不共享引用
+  assert.notEqual(result.preset.steps, rawSteps);
+  assert.notEqual(result.preset.steps[0], rawSteps[0]);
+  assert.notEqual(result.preset.steps[0].key, rawSteps[0].key);
+  assert.equal(result.list[0], result.preset);
+
+  // 入参本身未被修改
+  assert.deepEqual(prepareClean(config), { steps: [step(A(), 30, 60), step(X(), 40, 70)], repeatCount: 0 });
+});
+
+/** 生成一份不受入参改动影响的标准配置，便于断言。 */
+function prepareClean(config) {
+  return normalizePresetConfig(config);
+}
+
+test('savePreset：保留循环次数（指定轮数）并校验其合法性', () => {
+  const result = savePreset(sanitizePresetList([]), 'X1 两轮', {
+    steps: [step(X(), 30, 60), step(ONE(), 40, 70)],
+    repeatCount: 2,
+  }, { now: 5, idFactory: () => 'p_2' });
+  assert.equal(result.ok, true);
+  assert.equal(result.preset.repeatCount, 2);
+
+  for (const badRepeat of [-1, 1000001, 1.5, null, true]) {
+    const bad = savePreset([], '坏轮数', { steps: [step(X(), 30, 60)], repeatCount: badRepeat });
+    assert.equal(bad.ok, false, `repeatCount=${JSON.stringify(badRepeat)} 应被拒绝`);
+    assert.match(bad.error, /无效/);
+  }
+});
+
+test('savePreset：同名（忽略大小写与多余空白）更新已有预设，保留 id 与 createdAt', () => {
+  const first = savePreset([], 'AB 循环', abConfig(), { now: 100, idFactory: () => 'p_1' });
+  const original = first.preset;
+
+  const updatedConfig = {
+    steps: [step(A(), 25, 55), step(X(), 45, 95)],
+    repeatCount: 3,
+  };
+  const second = savePreset(first.list, '  ab   循环 ', updatedConfig, { now: 200, idFactory: () => 'p_other' });
+
+  assert.equal(second.ok, true);
+  assert.equal(second.replaced, true);
+  assert.equal(second.list.length, 1);
+  assert.equal(second.preset.id, 'p_1');
+  assert.equal(second.preset.createdAt, 100);
+  assert.equal(second.preset.updatedAt, 200);
+  assert.equal(second.preset.name, 'ab 循环', '名称更新为本次输入（已清理空白）');
+  assert.equal(second.preset.repeatCount, 3);
+  assert.equal(second.preset.steps[0].holdMs, 25);
+  assert.equal(second.preset.steps[1].gapMs, 95);
+  assert.equal(second.list[0], second.preset);
+  assert.equal(original.steps[0].holdMs, 30, '旧对象保持不变');
+});
+
+test('savePreset：最多保存 30 个预设，满额时仍可更新已有预设', () => {
+  assert.equal(PRESET_LIMITS.countMax, 30);
+  let list = [];
+  for (let i = 1; i <= PRESET_LIMITS.countMax; i += 1) {
+    const res = savePreset(list, `预设 ${i}`, { steps: [step(A(), 30, 60)], repeatCount: 0 }, {
+      now: i,
+      idFactory: () => `p_${i}`,
+    });
+    assert.equal(res.ok, true);
+    list = res.list;
+  }
+  assert.equal(list.length, 30);
+
+  const overflow = savePreset(list, '第 31 个', { steps: [step(A(), 30, 60)], repeatCount: 0 }, {
+    now: 31,
+    idFactory: () => 'p_31',
+  });
+  assert.equal(overflow.ok, false);
+  assert.match(overflow.error, /最多保存 30 个预设/);
+  assert.equal(overflow.list.length, 30);
+
+  const updateWhenFull = savePreset(list, '预设 7', { steps: [step(X(), 10, 10)], repeatCount: 9 }, {
+    now: 77,
+    idFactory: () => 'p_never',
+  });
+  assert.equal(updateWhenFull.ok, true);
+  assert.equal(updateWhenFull.replaced, true);
+  assert.equal(updateWhenFull.list.length, 30);
+  assert.equal(findPresetByName(updateWhenFull.list, '预设 7').repeatCount, 9);
+});
+
+test('savePreset：拒绝无效名称与无效配置（时间越界、Esc、缺少按键等）', () => {
+  const base = abConfig();
+
+  const emptyName = savePreset([], '   ', base);
+  assert.equal(emptyName.ok, false);
+  assert.match(emptyName.error, /起个名字/);
+
+  const longName = savePreset([], '一'.repeat(17), base);
+  assert.equal(longName.ok, false);
+  assert.match(longName.error, /最多 16/);
+
+  const invalidConfigs = [
+    { steps: [step(A(), 5, 60)], repeatCount: 0 },
+    { steps: [step(A(), 30, 9)], repeatCount: 0 },
+    { steps: [], repeatCount: 0 },
+    { steps: [step({ key: 'Escape', code: 'Escape' }, 30, 60)], repeatCount: 0 },
+    { steps: [step(A(), 30, 60)], repeatCount: -1 },
+  ];
+  for (const cfg of invalidConfigs) {
+    const res = savePreset([], '无效配置', cfg);
+    assert.equal(res.ok, false, `配置 ${JSON.stringify(cfg)} 应被拒绝`);
+    assert.match(res.error, /无效/);
+  }
+
+  assert.equal(savePreset([], null, base).ok, false);
+  assert.equal(savePreset(undefined, 'AB', base, { idFactory: () => 'p_ok' }).ok, true, 'list 可宽松处理非数组');
+});
+
+test('savePreset：id 冲突时自动重新生成', () => {
+  const first = savePreset([], '第一个', abConfig(), { idFactory: () => 'dup' });
+  const factory = seqFactory(['dup', 'dup', 'fresh']);
+  const second = savePreset(first.list, '第二个', abConfig(), { idFactory: factory });
+  assert.equal(second.ok, true);
+  assert.equal(second.preset.id, 'fresh');
+  assert.deepEqual(second.list.map((p) => p.id), ['dup', 'fresh']);
+});
+
+test('removePreset：只删除匹配 id 的预设，不影响原数组', () => {
+  const first = savePreset([], '第一个', abConfig(), { now: 1, idFactory: () => 'p_1' });
+  const second = savePreset(first.list, '第二个', abConfig(2), { now: 2, idFactory: () => 'p_2' });
+  const list = second.list;
+
+  const res = removePreset(list, 'p_1');
+  assert.equal(res.removed.id, 'p_1');
+  assert.deepEqual(res.list.map((p) => p.id), ['p_2']);
+  assert.equal(list.length, 2, '原数组不变');
+
+  const missing = removePreset(list, 'nope');
+  assert.equal(missing.removed, null);
+  assert.equal(missing.list.length, 2);
+  assert.equal(removePreset(null, 'p_1').list.length, 0);
+});
+
+test('sanitizePreset：逐字段校验，丢弃无效条目并允许 id 缺失', () => {
+  const valid = {
+    id: 'p_1',
+    name: ' AB 循环 ',
+    steps: [step(A(), 30, 60), step(X(), 40, 70)],
+    repeatCount: 5,
+    createdAt: 100,
+    updatedAt: 200,
+    extra: 'ignored',
+  };
+  const clean = sanitizePreset(valid);
+  assert.deepEqual(Object.keys(clean).sort(), ['createdAt', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
+  assert.equal(clean.name, 'AB 循环');
+  assert.equal(clean.id, 'p_1');
+  assert.equal(clean.createdAt, 100);
+  assert.equal(clean.updatedAt, 200);
+  assert.equal(clean.repeatCount, 5);
+  assert.equal(clean.steps.length, 2);
+
+  const noId = sanitizePreset({ name: '无 id', steps: [step(A(), 30, 60)], repeatCount: 0 });
+  assert.equal(noId.id, null);
+  assert.equal(noId.createdAt, 0);
+  assert.equal(noId.updatedAt, 0);
+
+  const badId = sanitizePreset({ id: 'x'.repeat(65), name: '坏 id', steps: [step(A(), 30, 60)], repeatCount: 0 });
+  assert.equal(badId.id, null);
+
+  const invalidEntries = [
+    null,
+    'AB',
+    [],
+    { name: '', steps: [step(A(), 30, 60)], repeatCount: 0 },
+    { name: '一'.repeat(17), steps: [step(A(), 30, 60)], repeatCount: 0 },
+    { name: '坏按键', steps: [], repeatCount: 0 },
+    { name: '坏时间', steps: [step(A(), 5, 60)], repeatCount: 0 },
+    { name: '坏轮数', steps: [step(A(), 30, 60)], repeatCount: 1000001 },
+    { id: 'p_bad', name: 'Esc 目标', steps: [step({ key: 'Escape', code: 'Escape' }, 30, 60)], repeatCount: 0 },
+  ];
+  for (const entry of invalidEntries) {
+    assert.equal(sanitizePreset(entry), null, `${JSON.stringify(entry)} 应被丢弃`);
+  }
+});
+
+test('sanitizePresetList：过滤无效条目、补齐/去重 id、同名（忽略大小写）只留第一个、限制数量、深拷贝', () => {
+  assert.deepEqual(sanitizePresetList(null), []);
+  assert.deepEqual(sanitizePresetList({ length: 1 }), []);
+  assert.deepEqual(sanitizePresetList('oops'), []);
+
+  const raw = [
+    { id: 'p_1', name: 'AB 循环', steps: [step(A(), 30, 60)], repeatCount: 0, createdAt: 1 },
+    null,
+    { name: '没有 id', steps: [step(X(), 30, 60)], repeatCount: 2 },
+    { id: 'p_1', name: '重复 id', steps: [step(ONE(), 30, 60)], repeatCount: 0 },
+    { id: 'p_2', name: 'ab 循环', steps: [step(X(), 30, 60)], repeatCount: 0 },
+    { id: 'p_3', name: '坏时间', steps: [step(X(), 1, 60)], repeatCount: 0 },
+    { id: 'p_4', name: ' Esc ', steps: [{ key: { key: 'Escape', code: 'Escape', keyCode: 27 } }], repeatCount: 0 },
+  ];
+  const clean = sanitizePresetList(raw);
+  assert.deepEqual(clean.map((p) => p.name), ['AB 循环', '没有 id', '重复 id']);
+  assert.equal(clean[0].id, 'p_1');
+  assert.match(clean[1].id, /^p_auto_/);
+  assert.notEqual(clean[2].id, 'p_1', '重复 id 应重新分配');
+  assert.ok(!['p_1'].includes(clean[2].id));
+
+  // 深拷贝：修改清洗结果不影响原始数据
+  clean[0].steps[0].holdMs = 777;
+  assert.equal(raw[0].steps[0].holdMs, 30);
+
+  // 超过上限截断
+  const many = Array.from({ length: PRESET_LIMITS.countMax + 5 }, (_, i) => ({
+    id: `p_${i}`,
+    name: `预设 ${i}`,
+    steps: [step(A(), 30, 60)],
+    repeatCount: 0,
+  }));
+  assert.equal(sanitizePresetList(many).length, PRESET_LIMITS.countMax);
+
+  // 缺失 / 空 id 依次分配且不冲突
+  const auto = sanitizePresetList([
+    { name: '甲', steps: [step(A(), 30, 60)], repeatCount: 0 },
+    { id: 'p_auto_1', name: '乙', steps: [step(A(), 30, 60)], repeatCount: 0 },
+    { name: '丙', steps: [step(A(), 30, 60)], repeatCount: 0 },
+  ]);
+  assert.equal(new Set(auto.map((p) => p.id)).size, 3);
+});
+
+test('findPresetByName / findPresetById：忽略名称大小写与首尾空白，容忍异常输入', () => {
+  const list = [
+    { id: 'p_1', name: 'AB 循环' },
+    { id: 'p_2', name: 'X1 连招' },
+  ];
+  assert.equal(findPresetByName(list, '  ab 循环 ').id, 'p_1');
+  assert.equal(findPresetByName(list, 'x1 连招').id, 'p_2');
+  assert.equal(findPresetByName(list, '不存在'), null);
+  assert.equal(findPresetByName(list, '  '), null);
+  assert.equal(findPresetByName(null, 'AB 循环'), null);
+  assert.equal(findPresetByName([null, { name: 5 }], 'AB 循环'), null);
+
+  assert.equal(findPresetById(list, 'p_2').name, 'X1 连招');
+  assert.equal(findPresetById(list, 'p_9'), null);
+  assert.equal(findPresetById(list, ''), null);
+  assert.equal(findPresetById(list, null), null);
+  assert.equal(findPresetById(null, 'p_1'), null);
+});
+
+test('presetConfig：返回独立配置副本，无效预设返回 null', () => {
+  const saved = savePreset([], 'AB 循环', abConfig(4), { idFactory: () => 'p_1' }).preset;
+  const cfg1 = presetConfig(saved);
+  const cfg2 = presetConfig(saved);
+  assert.notEqual(cfg1, cfg2);
+  assert.notEqual(cfg1.steps, saved.steps);
+  assert.notEqual(cfg1.steps[0].key, saved.steps[0].key);
+  assert.equal(cfg1.repeatCount, 4);
+  assert.equal(cfg1.steps[1].key.label, 'X');
+
+  cfg1.steps[0].holdMs = 999;
+  cfg1.steps[0].key.label = '被改了';
+  assert.equal(saved.steps[0].holdMs, 30);
+  assert.equal(saved.steps[0].key.label, 'A');
+  assert.equal(presetConfig(saved).steps[0].holdMs, 30);
+
+  assert.equal(presetConfig(null), null);
+  assert.equal(presetConfig({ steps: [], repeatCount: 0 }), null);
+  assert.equal(presetConfig({ steps: [step(A(), 5, 60)], repeatCount: 0 }), null);
+});
+
+test('configSignature / findMatchingPreset：完全一致才匹配，时长、轮数、修饰键任一不同都不匹配', () => {
+  const saved = savePreset([], 'AB 循环', abConfig(2), { idFactory: () => 'p_ab' }).preset;
+  const list = [saved];
+
+  const same = abConfig(2);
+  assert.equal(configSignature(presetConfig(saved)), configSignature(same));
+  assert.equal(findMatchingPreset(list, same).id, 'p_ab');
+
+  const diffs = [
+    { ...abConfig(2), steps: [step(A(), 31, 60), step(X(), 40, 70)] },
+    { ...abConfig(2), steps: [step(A(), 30, 61), step(X(), 40, 70)] },
+    { ...abConfig(2), steps: [step(A(), 30, 60), step(X(), 40, 71)] },
+    { ...abConfig(2), steps: [step(A(), 30, 60), step(ONE(), 40, 70)] },
+    { ...abConfig(2), repeatCount: 0 },
+    { ...abConfig(2), repeatCount: 3 },
+  ];
+  for (const cfg of diffs) {
+    assert.notEqual(configSignature(cfg), configSignature(presetConfig(saved)));
+    assert.equal(findMatchingPreset(list, cfg), null);
+  }
+
+  // 修饰键不同（Ctrl + A vs A）不能视为同一预设
+  const ctrlA = { ...A(), label: 'Ctrl + A', modifiers: { alt: false, ctrl: true, meta: false, shift: false }, text: '' };
+  const modified = { steps: [step(ctrlA, 30, 60), step(X(), 40, 70)], repeatCount: 2 };
+  assert.equal(findMatchingPreset(list, modified), null);
+
+  // 原始配置里的 key 字段顺序 / 额外字段不影响匹配
+  const withExtra = {
+    steps: [
+      { gapMs: 60, holdMs: 30, key: { ...A(), note: 'extra' }, extra: true },
+      { key: { ...X() }, holdMs: 40, gapMs: 70 },
+    ],
+    repeatCount: 2,
+  };
+  assert.equal(findMatchingPreset(list, withExtra).id, 'p_ab');
+
+  assert.equal(findMatchingPreset(null, same), null);
+  assert.equal(findMatchingPreset([], same), null);
+  assert.equal(configSignature(null), configSignature({ steps: [], repeatCount: 0 }));
+});
+
+test('describePreset：显示循环方式与估算频率', () => {
+  const infinite = savePreset([], 'AB 循环', abConfig(0), { idFactory: () => 'p_1' }).preset;
+  // 一轮 = (30+60) + (40+70) = 200ms，2 个按键 → 10 次/秒
+  assert.equal(describePreset(infinite), '无限循环 · 约 10 次/秒');
+
+  const fixed = savePreset([], 'X1 两轮', {
+    steps: [step(X(), 30, 60), step(ONE(), 30, 60)],
+    repeatCount: 2,
+  }, { idFactory: () => 'p_2' }).preset;
+  // 一轮 = 180ms，2 个按键 → 约 11 次/秒
+  assert.equal(describePreset(fixed), '2 轮 · 约 11 次/秒');
+
+  assert.equal(describePreset(null), '');
+  assert.equal(describePreset('x'), '');
+});
+
+test('完整流程：保存 A → B 循环为预设 → 改动当前配置 → 套用预设恢复 → 删除预设', () => {
+  // 用 X → 1 组合模拟“保存一组组合、套用、删除”的完整流程
+  let list = [];
+  const combo = { steps: [step(X(), 30, 60), step(ONE(), 40, 70)], repeatCount: 0 };
+
+  const saved = savePreset(list, 'X1 循环', combo, { now: 1000, idFactory: () => 'p_x1' });
+  assert.equal(saved.ok, true);
+  list = saved.list;
+
+  // 用户修改了当前配置 → 不再匹配任何预设
+  const changed = { steps: [step(X(), 80, 60), step(ONE(), 40, 70)], repeatCount: 0 };
+  assert.equal(findMatchingPreset(list, changed), null);
+
+  // 套用预设得到干净的原始配置
+  const restored = presetConfig(findPresetByName(list, 'x1 循环'));
+  assert.equal(configSignature(restored), configSignature(combo));
+  assert.equal(findMatchingPreset(list, restored).name, 'X1 循环');
+
+  // 删除后列表为空，旧匹配失效
+  const removed = removePreset(list, 'p_x1');
+  assert.equal(removed.removed.name, 'X1 循环');
+  assert.deepEqual(removed.list, []);
+  assert.equal(findMatchingPreset(removed.list, restored), null);
+});

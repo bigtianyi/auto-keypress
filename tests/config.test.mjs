@@ -1,0 +1,245 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  LIMITS,
+  DEFAULT_TIMING,
+  createDefaultConfig,
+  validateConfig,
+  sanitizeConfig,
+  firstValidationError,
+  sequenceLabel,
+  formatRate,
+  estimateRate,
+  formatSequenceRate,
+  estimateSequenceRate,
+  estimateCycleMs,
+} from '../auto-keypress/config.js';
+import { getPresetKey } from '../auto-keypress/keymap.js';
+
+const X = () => getPresetKey('KeyX');
+const ONE = () => getPresetKey('Digit1');
+
+function step(key, holdMs, gapMs) {
+  return { key, holdMs, gapMs };
+}
+
+test('默认配置合法且每次返回新对象', () => {
+  const a = createDefaultConfig();
+  const b = createDefaultConfig();
+  assert.notEqual(a, b);
+  assert.notEqual(a.steps, b.steps);
+  assert.equal(a.steps.length, 1);
+  assert.equal(a.steps[0].key.label, 'Space');
+  assert.equal(a.steps[0].holdMs, DEFAULT_TIMING.holdMs);
+  assert.equal(a.steps[0].gapMs, DEFAULT_TIMING.gapMs);
+  assert.equal(a.repeatCount, 0);
+  assert.equal(validateConfig(a).ok, true);
+});
+
+test('默认配置速率约为 4.0 次/秒', () => {
+  assert.equal(formatRate(50, 200), '约 4.0 次/秒');
+  assert.equal(formatRate(10, 10), '约 50 次/秒');
+  assert.equal(formatRate(1000, 1000), '约 0.50 次/秒');
+  assert.equal(formatRate(NaN, 200), '—');
+  assert.equal(estimateRate(50, 200), 4);
+});
+
+test('序列速率：按“按键个数 × 1000 / 一轮总耗时”估算', () => {
+  const def = createDefaultConfig().steps;
+  assert.equal(estimateSequenceRate(def), 4);
+  assert.equal(formatSequenceRate(def), '约 4.0 次/秒');
+
+  // X(50+200) → 1(50+200)：一轮 500ms 发 2 次 → 4 次/秒
+  const pair = [step(X(), 50, 200), step(ONE(), 50, 200)];
+  assert.equal(estimateSequenceRate(pair), 4);
+  assert.equal(formatSequenceRate(pair), '约 4.0 次/秒');
+  assert.equal(estimateCycleMs(pair), 500);
+
+  // X(30+60) → 1(30+60)：一轮 180ms 发 2 次 → 约 11 次/秒
+  const fast = [step(X(), 30, 60), step(ONE(), 30, 60)];
+  assert.ok(Math.abs(estimateSequenceRate(fast) - 11.1111) < 0.001);
+  assert.equal(formatSequenceRate(fast), '约 11 次/秒');
+
+  // 不同时间：X(10+10) → 1(100+900)：一轮 1020ms 发 2 次 → 约 2.0 次/秒
+  const mixed = [step(X(), 10, 10), step(ONE(), 100, 900)];
+  assert.equal(formatSequenceRate(mixed), '约 2.0 次/秒');
+
+  assert.equal(formatSequenceRate([]), '—');
+  assert.equal(formatSequenceRate(null), '—');
+  assert.equal(formatSequenceRate([step(X(), NaN, 100)]), '—');
+  assert.equal(formatSequenceRate([step(X(), 50, -1)]), '—');
+  assert.equal(estimateCycleMs([]), null);
+});
+
+test('validateConfig 接受 X → 1 序列并把数字字符串转成整数', () => {
+  const result = validateConfig({
+    steps: [
+      { key: X(), holdMs: '30', gapMs: '150' },
+      { key: ONE(), holdMs: 50, gapMs: '100' },
+    ],
+    repeatCount: '12',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.steps.length, 2);
+  assert.equal(result.config.steps[0].key.label, 'X');
+  assert.equal(result.config.steps[0].holdMs, 30);
+  assert.equal(result.config.steps[0].gapMs, 150);
+  assert.equal(result.config.steps[1].key.label, '1');
+  assert.equal(result.config.steps[1].holdMs, 50);
+  assert.equal(result.config.steps[1].gapMs, 100);
+  assert.equal(result.config.repeatCount, 12);
+  assert.deepEqual(result.errors, {});
+  assert.equal(firstValidationError(result.errors), null);
+});
+
+test('validateConfig 边界值：按键个数、按住时长、间隔、循环次数的最小与最大值通过', () => {
+  for (const count of [LIMITS.stepCount.min, LIMITS.stepCount.max]) {
+    const steps = Array.from({ length: count }, () => step(X(), 50, 200));
+    const result = validateConfig({ steps, repeatCount: 0 });
+    assert.equal(result.ok, true, `steps=${count}`);
+    assert.equal(result.config.steps.length, count);
+  }
+  for (const value of [LIMITS.holdMs.min, LIMITS.holdMs.max]) {
+    const result = validateConfig({ steps: [step(X(), value, 200)], repeatCount: 0 });
+    assert.equal(result.ok, true, `holdMs=${value}`);
+  }
+  for (const value of [LIMITS.gapMs.min, LIMITS.gapMs.max]) {
+    const result = validateConfig({ steps: [step(X(), 50, value)], repeatCount: 0 });
+    assert.equal(result.ok, true, `gapMs=${value}`);
+  }
+  for (const value of [LIMITS.repeatCount.min, LIMITS.repeatCount.max]) {
+    const result = validateConfig({ steps: [step(X(), 50, 200)], repeatCount: value });
+    assert.equal(result.ok, true, `repeatCount=${value}`);
+  }
+});
+
+test('validateConfig 拒绝越界、非整数与空值', () => {
+  for (const holdMs of [9, 60001, 50.5, '', 'abc', true, NaN]) {
+    const result = validateConfig({ steps: [step(X(), holdMs, 100)], repeatCount: 0 });
+    assert.equal(result.ok, false, `holdMs=${String(holdMs)}`);
+    assert.match(result.errors.steps[0].holdMs, /按住时长需为 10–60000/);
+  }
+  for (const gapMs of [9, 3600001, NaN, '', false]) {
+    const result = validateConfig({ steps: [step(X(), 50, gapMs)], repeatCount: 0 });
+    assert.equal(result.ok, false, `gapMs=${String(gapMs)}`);
+    assert.match(result.errors.steps[0].gapMs, /间隔时间需为 10–3600000/);
+  }
+  for (const repeatCount of [-1, 1000001, 1.5, '']) {
+    const result = validateConfig({ steps: [step(X(), 50, 200)], repeatCount });
+    assert.equal(result.ok, false, `repeatCount=${String(repeatCount)}`);
+    assert.match(result.errors.repeatCount, /循环次数需为 0–1000000/);
+  }
+});
+
+test('validateConfig 一次返回全部步骤与次数字段的错误', () => {
+  const result = validateConfig({
+    steps: [
+      { key: null, holdMs: 1, gapMs: 0 },
+      { key: X(), holdMs: 50, gapMs: 200 },
+      { key: ONE(), holdMs: 60001, gapMs: 3600001 },
+    ],
+    repeatCount: -5,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.config, null);
+  assert.deepEqual(Object.keys(result.errors.steps[0]).sort(), ['gapMs', 'holdMs', 'key']);
+  assert.deepEqual(result.errors.steps[1], {});
+  assert.deepEqual(Object.keys(result.errors.steps[2]).sort(), ['gapMs', 'holdMs']);
+  assert.ok(result.errors.repeatCount);
+  const first = firstValidationError(result.errors);
+  assert.match(first, /^第 1 个按键/);
+  assert.match(result.errors.steps[2].holdMs, /^第 3 个按键的按住时长需为 10–60000/);
+  assert.match(result.errors.steps[2].gapMs, /^第 3 个按键的间隔时间需为 10–3600000/);
+});
+
+test('Esc 不能出现在序列任意位置，并指出具体序号', () => {
+  const escKey = { code: 'Escape', key: 'Escape', keyCode: 27, modifiers: {} };
+  const result = validateConfig({
+    steps: [step(X(), 50, 200), step(escKey, 50, 200), step(ONE(), 50, 200)],
+    repeatCount: 0,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.errors.steps[1].key, /第 2 个按键不能是 Esc/);
+  assert.deepEqual(result.errors.steps[0], {});
+  assert.match(firstValidationError(result.errors), /第 2 个按键不能是 Esc/);
+});
+
+test('空序列与超过上限的序列会被拒绝', () => {
+  const empty = validateConfig({ steps: [], repeatCount: 0 });
+  assert.equal(empty.ok, false);
+  assert.match(firstValidationError(empty.errors), /至少添加一个按键/);
+
+  const missing = validateConfig({ repeatCount: 0 });
+  assert.equal(missing.ok, false);
+
+  const tooMany = Array.from({ length: LIMITS.stepCount.max + 1 }, () => step(X(), 50, 200));
+  const over = validateConfig({ steps: tooMany, repeatCount: 0 });
+  assert.equal(over.ok, false);
+  assert.match(firstValidationError(over.errors), /最多支持 12 个按键/);
+});
+
+test('validateConfig 兼容旧版单键结构 { key, holdMs, gapMs }', () => {
+  const result = validateConfig({
+    key: getPresetKey('Enter'),
+    holdMs: 30,
+    gapMs: 150,
+    repeatCount: 7,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.steps.length, 1);
+  assert.equal(result.config.steps[0].key.label, 'Enter');
+  assert.equal(result.config.steps[0].holdMs, 30);
+  assert.equal(result.config.steps[0].gapMs, 150);
+  assert.equal(result.config.repeatCount, 7);
+});
+
+test('sanitizeConfig 宽松清洗存储数据与旧版单键存档', () => {
+  const fallback = sanitizeConfig(null);
+  assert.equal(fallback.steps.length, 1);
+  assert.equal(fallback.steps[0].key.label, 'Space');
+  assert.equal(fallback.steps[0].holdMs, 50);
+
+  const cleaned = sanitizeConfig({
+    steps: [
+      { key: { code: 'KeyW', key: 'w', keyCode: 87, modifiers: {} }, holdMs: '9999999', gapMs: 120 },
+      { key: { code: 'Escape', key: 'Escape', keyCode: 27 }, holdMs: 20, gapMs: 20 },
+      { key: null, holdMs: 30, gapMs: 40 },
+    ],
+    repeatCount: '8',
+  });
+  assert.equal(cleaned.steps.length, 3);
+  assert.equal(cleaned.steps[0].key.label, 'W');
+  assert.equal(cleaned.steps[0].holdMs, 50, '越界值回退默认');
+  assert.equal(cleaned.steps[0].gapMs, 120);
+  assert.equal(cleaned.steps[1].key.label, 'Space', 'Esc 存档回退为空格');
+  assert.equal(cleaned.steps[1].holdMs, 20);
+  assert.equal(cleaned.steps[2].key.label, 'Space', '无效按键回退为空格');
+  assert.equal(cleaned.steps[2].gapMs, 40);
+  assert.equal(cleaned.repeatCount, 8);
+
+  const tooMany = sanitizeConfig({
+    steps: Array.from({ length: 30 }, () => step(X(), 50, 200)),
+    repeatCount: 0,
+  });
+  assert.equal(tooMany.steps.length, LIMITS.stepCount.max);
+
+  // 旧版单键存档迁移为单步序列
+  const legacy = sanitizeConfig({ key: { code: 'KeyW', key: 'w', keyCode: 87 }, holdMs: 30, gapMs: 150, repeatCount: 2 });
+  assert.equal(legacy.steps.length, 1);
+  assert.equal(legacy.steps[0].key.label, 'W');
+  assert.equal(legacy.steps[0].holdMs, 30);
+  assert.equal(legacy.steps[0].gapMs, 150);
+  assert.equal(legacy.repeatCount, 2);
+});
+
+test('sequenceLabel 用箭头连接按键展示名', () => {
+  assert.equal(sequenceLabel([step(X(), 50, 200)]), 'X');
+  assert.equal(sequenceLabel([step(X(), 50, 200), step(ONE(), 50, 200)]), 'X → 1');
+  assert.equal(
+    sequenceLabel({ steps: [step(getPresetKey('Space'), 50, 200), step(getPresetKey('Enter'), 50, 200)] }),
+    'Space → Enter'
+  );
+  assert.equal(sequenceLabel([]), '');
+  assert.equal(sequenceLabel(null), '');
+});

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "按键连发器",
+  "short_name": "按键连发器",
+  "version": "1.2.0",
+  "description": "自定义按键序列循环工具：按顺序连发 X → 1 等多个按键，每个按键可单独设置按住与间隔，支持保存常用预设，按 Esc 暂停 / 继续。",
+  "minimum_chrome_version": "118",
+  "permissions": ["debugger", "scripting", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "按键连发器",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

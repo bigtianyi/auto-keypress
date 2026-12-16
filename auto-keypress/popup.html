@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>按键连发器</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="36" height="36">
+            <defs>
+              <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#7C7FFF"/>
+                <stop offset="1" stop-color="#4338CA"/>
+              </linearGradient>
+            </defs>
+            <rect width="36" height="36" rx="11" fill="url(#brandGrad)"/>
+            <circle cx="11.5" cy="9.6" r="1.5" fill="#fff" opacity=".62"/>
+            <circle cx="18" cy="9.6" r="1.5" fill="#fff" opacity=".62"/>
+            <circle cx="24.5" cy="9.6" r="1.5" fill="#fff" opacity=".62"/>
+            <rect x="7" y="14" width="22" height="14.5" rx="4.6" fill="#fff" fill-opacity=".96"/>
+            <path d="M15.4 17.7 L21.7 21.25 L15.4 24.8 Z" fill="#4F46E5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>按键连发器</h1>
+          <p>AUTO KEY PRESSER</p>
+        </div>
+      </div>
+      <div class="status" id="statusPill" data-state="idle" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="statusText">待机中</span>
+      </div>
+    </header>
+
+    <main class="panel">
+      <fieldset class="controls" id="controls">
+        <legend class="sr-only">循环设置</legend>
+
+        <section class="section">
+          <div class="section-head">
+            <span class="section-title">按键序列</span>
+            <span class="rate-badge" id="rateBadge">约 4.0 次/秒</span>
+          </div>
+          <div class="steps" id="stepList" role="list" aria-label="按键序列"></div>
+          <div class="seq-foot">
+            <button type="button" class="add-step" id="addStepBtn">
+              <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+                <path d="M7 2.4v9.2M2.4 7h9.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <span id="addStepLabel">添加按键</span>
+            </button>
+            <span class="seq-hint" id="seqHint">按序号顺序循环执行</span>
+          </div>
+          <div class="presets" id="presets" role="group" aria-label="快捷添加按键"></div>
+
+          <div class="preset-bar" id="presetBar">
+            <div class="preset-row" id="presetListRow">
+              <span class="preset-bar-label" id="presetBarLabel">预设</span>
+              <div class="preset-chips" id="presetChips" role="list" aria-label="已保存的预设"></div>
+              <button type="button" class="preset-save" id="savePresetBtn" title="把当前按键序列与循环次数保存为预设，方便以后一键套用">
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true">
+                  <path d="M7 2.6v8.8M2.6 7h8.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+                <span>存为预设</span>
+              </button>
+            </div>
+
+            <form class="preset-row preset-form" id="presetForm" hidden novalidate>
+              <input id="presetNameInput" type="text" maxlength="16" placeholder="预设名称，如 AB 循环" autocomplete="off" spellcheck="false" aria-label="预设名称">
+              <button type="submit" class="preset-ok" id="presetSaveBtn">保存</button>
+              <button type="button" class="preset-cancel" id="presetCancelBtn">取消</button>
+            </form>
+
+            <div class="preset-row preset-confirm" id="presetConfirm" hidden>
+              <span class="preset-confirm-text" id="presetConfirmText"></span>
+              <button type="button" class="preset-danger" id="presetConfirmBtn">删除</button>
+              <button type="button" class="preset-cancel" id="presetCancelDeleteBtn">取消</button>
+            </div>
+          </div>
+        </section>
+
+        <hr class="divider">
+
+        <section class="section repeat-section">
+          <span class="section-title">循环次数</span>
+          <div class="repeat-controls">
+            <div class="segmented" role="group" aria-label="循环方式">
+              <button type="button" class="segment active" id="repeatInfinite" data-repeat="infinite" aria-pressed="true">无限循环</button>
+              <button type="button" class="segment" id="repeatFixed" data-repeat="fixed" aria-pressed="false">指定次数</button>
+            </div>
+            <label class="count-field" id="countWrap" hidden>
+              <input id="repeatInput" type="number" inputmode="numeric" min="1" max="1000000" step="1" autocomplete="off" spellcheck="false" aria-label="循环次数">
+              <span class="unit">次</span>
+            </label>
+          </div>
+        </section>
+      </fieldset>
+
+      <div class="live" id="livePanel" hidden>
+        <div class="live-glow" aria-hidden="true"></div>
+        <div class="live-top">
+          <div class="live-status">
+            <span class="equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="live-title" id="liveTitle">正在循环</span>
+            <span class="live-key" id="liveKey">Space</span>
+          </div>
+          <span class="live-time" id="liveTime">00:00</span>
+        </div>
+        <div class="live-seq" id="liveSeq" aria-hidden="true"></div>
+        <div class="live-bottom">
+          <span>已发送 <strong id="liveCount">0</strong> 次</span>
+          <span class="live-sep">·</span>
+          <span id="liveRate">约 4.0 次/秒</span>
+          <span class="live-phase" id="livePhase">第 1 轮</span>
+        </div>
+      </div>
+
+      <div class="banner" id="banner" role="alert" hidden>
+        <span class="banner-icon" id="bannerIcon" aria-hidden="true"></span>
+        <span class="banner-text" id="bannerText"></span>
+        <button type="button" class="banner-close" id="bannerClose" aria-label="关闭提示">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="action-row">
+        <button type="button" class="action" id="actionBtn" data-mode="start" disabled>
+          <span class="action-icons" aria-hidden="true">
+            <svg class="icon icon-play" viewBox="0 0 18 18" fill="none">
+              <path d="M5 3.4v11.2a.7.7 0 0 0 1.08.59l8.8-5.6a.7.7 0 0 0 0-1.18l-8.8-5.6A.7.7 0 0 0 5 3.4Z" fill="currentColor"/>
+            </svg>
+            <svg class="icon icon-stop" viewBox="0 0 14 14" fill="none">
+              <rect x="1.5" y="1.5" width="11" height="11" rx="2.6" fill="currentColor"/>
+            </svg>
+            <span class="spinner"></span>
+          </span>
+          <span id="actionLabel">开始循环</span>
+        </button>
+        <button type="button" class="action-alt" id="altBtn" data-mode="pause" hidden>
+          <svg class="alt-icon alt-icon-pause" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <rect x="2" y="1.7" width="3.5" height="10.6" rx="1.2" fill="currentColor"/>
+            <rect x="8.5" y="1.7" width="3.5" height="10.6" rx="1.2" fill="currentColor"/>
+          </svg>
+          <svg class="alt-icon alt-icon-stop" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <rect x="1.7" y="1.7" width="10.6" height="10.6" rx="2.6" fill="currentColor"/>
+          </svg>
+          <span id="altLabel">暂停</span>
+        </button>
+      </div>
+
+      <p class="note">运行时会显示 Chrome 调试提示条，用于向网页发送真实按键</p>
+    </main>
+
+    <footer class="footer">
+      <span><kbd>Esc</kbd> 暂停 / 继续</span>
+      <span class="footer-dot">·</span>
+      <span>关闭弹窗后仍继续运行</span>
+    </footer>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

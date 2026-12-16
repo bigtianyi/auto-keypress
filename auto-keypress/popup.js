@@ -1,0 +1,1533 @@
+/**
+ * popup.js — 弹窗交互：按键序列编辑（录制 / 添加 / 删除）、每键时间设置、
+ * 循环次数、预设的保存 / 套用 / 更新 / 删除、启动 / 暂停 / 继续 / 停止与运行状态展示。
+ */
+
+import {
+  PRESET_LIST,
+  getPresetKey,
+  keyFromKeyboardEvent,
+  isModifierOnlyKey,
+} from './keymap.js';
+import {
+  LIMITS,
+  DEFAULT_TIMING,
+  createDefaultConfig,
+  validateConfig,
+  sanitizeConfig,
+  formatSequenceRate,
+  sequenceLabel,
+  firstValidationError,
+} from './config.js';
+import {
+  PRESET_LIMITS,
+  validatePresetName,
+  sanitizePresetList,
+  findPresetById,
+  findMatchingPreset,
+  savePreset,
+  removePreset,
+  presetConfig,
+  describePreset,
+} from './presets.js';
+
+const byId = (id) => document.getElementById(id);
+
+const els = {
+  controls: byId('controls'),
+  statusPill: byId('statusPill'),
+  statusText: byId('statusText'),
+  stepList: byId('stepList'),
+  addStepBtn: byId('addStepBtn'),
+  addStepLabel: byId('addStepLabel'),
+  seqHint: byId('seqHint'),
+  presets: byId('presets'),
+  rateBadge: byId('rateBadge'),
+  repeatInfinite: byId('repeatInfinite'),
+  repeatFixed: byId('repeatFixed'),
+  countWrap: byId('countWrap'),
+  repeatInput: byId('repeatInput'),
+  livePanel: byId('livePanel'),
+  liveTitle: byId('liveTitle'),
+  liveKey: byId('liveKey'),
+  liveTime: byId('liveTime'),
+  liveSeq: byId('liveSeq'),
+  liveCount: byId('liveCount'),
+  liveRate: byId('liveRate'),
+  livePhase: byId('livePhase'),
+  banner: byId('banner'),
+  bannerIcon: byId('bannerIcon'),
+  bannerText: byId('bannerText'),
+  bannerClose: byId('bannerClose'),
+  actionBtn: byId('actionBtn'),
+  actionLabel: byId('actionLabel'),
+  altBtn: byId('altBtn'),
+  altLabel: byId('altLabel'),
+  presetBar: byId('presetBar'),
+  presetListRow: byId('presetListRow'),
+  presetChips: byId('presetChips'),
+  savePresetBtn: byId('savePresetBtn'),
+  presetForm: byId('presetForm'),
+  presetNameInput: byId('presetNameInput'),
+  presetSaveBtn: byId('presetSaveBtn'),
+  presetCancelBtn: byId('presetCancelBtn'),
+  presetConfirm: byId('presetConfirm'),
+  presetConfirmText: byId('presetConfirmText'),
+  presetConfirmBtn: byId('presetConfirmBtn'),
+  presetCancelDeleteBtn: byId('presetCancelDeleteBtn'),
+};
+
+const BANNER_ICONS = Object.freeze({
+  error: '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.7v3.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="8" cy="11.3" r=".95" fill="currentColor"/></svg>',
+  success: '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M5 8.2l2.05 2.05L11 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  info: '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.5"/><path d="M8 7.3v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".95" fill="currentColor"/></svg>',
+});
+
+const REMOVE_ICON = '<svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true"><path d="M3.4 3.4l7.2 7.2M10.6 3.4l-7.2 7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+
+function emptyRuntimeState() {
+  return {
+    active: false,
+    starting: false,
+    paused: false,
+    count: 0,
+    cycles: 0,
+    startedAt: null,
+    phase: 'idle',
+    keyLabel: null,
+    stepLabels: null,
+    stepCount: null,
+    stepIndex: 0,
+    stepKeyLabel: null,
+    holdMs: null,
+    gapMs: null,
+    repeatCount: null,
+    lastResult: null,
+  };
+}
+
+/* ------------------------------- 状态 ------------------------------- */
+
+let config = createDefaultConfig();
+let recording = null; // null | { type: 'add' } | { type: 'edit', index }
+let repeatMode = 'infinite';
+let lastFixedCount = 10;
+let runtime = emptyRuntimeState();
+let busyMode = null; // null | 'starting' | 'stopping'
+let initializing = true;
+
+let savedPresets = []; // 已保存的预设列表
+let presetBarMode = 'list'; // 'list' | 'save' | 'confirmDelete'
+let pendingDeleteId = null; // 待确认删除的预设 id
+let activePresetId = null; // 当前配置与某个预设完全一致时，该预设的 id
+
+const FIXED_REPEAT_ERROR = '指定次数需为 1–1000000 之间的整数（不限次数请选择“无限循环”）。';
+
+let lastRenderedCount = -1;
+let lastLiveSeqKey = '';
+let shownResultKey = null;
+let bannerTimer = null;
+let pollTimer = null;
+let refreshSeq = 0;
+
+/* ----------------------------- 工具函数 ----------------------------- */
+
+function sendMessage(message) {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.runtime.sendMessage(message, (response) => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message || '扩展后台无响应'));
+        else resolve(response);
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function parseInputNumber(value) {
+  const text = String(value ?? '').trim();
+  if (text === '') return NaN;
+  return Number(text);
+}
+
+function isIntegerInRange(value, range) {
+  return Number.isInteger(value) && value >= range.min && value <= range.max;
+}
+
+function blurActiveElement() {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+}
+
+function saveConfig() {
+  try {
+    const payload = {
+      steps: config.steps.map((step) => ({
+        key: step.key,
+        holdMs: step.holdMs,
+        gapMs: step.gapMs,
+      })),
+      repeatCount: config.repeatCount,
+    };
+    chrome.storage.local.set({ config: payload }, () => {
+      void chrome.runtime.lastError;
+    });
+    syncActivePreset();
+  } catch (_) {
+    // 存储失败不影响当前会话使用。
+  }
+}
+
+async function loadConfig() {
+  try {
+    const stored = await chrome.storage.local.get('config');
+    config = sanitizeConfig(stored && stored.config);
+  } catch (_) {
+    config = createDefaultConfig();
+  }
+  if (config.repeatCount > 0) {
+    repeatMode = 'fixed';
+    lastFixedCount = config.repeatCount;
+  } else {
+    repeatMode = 'infinite';
+    lastFixedCount = 10;
+  }
+}
+
+async function loadPresets() {
+  try {
+    const stored = await chrome.storage.local.get('presets');
+    savedPresets = sanitizePresetList(stored && stored.presets);
+  } catch (_) {
+    savedPresets = [];
+  }
+}
+
+/** 把预设列表写入本地存储；失败时抛出带中文说明的错误。 */
+function persistPresets() {
+  return new Promise((resolve, reject) => {
+    try {
+      chrome.storage.local.set({ presets: savedPresets }, () => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message || '写入本地存储失败'));
+        else resolve();
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function formatElapsed(ms) {
+  const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const seconds = total % 60;
+  const minutes = Math.floor(total / 60) % 60;
+  const hours = Math.floor(total / 3600);
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  return hours > 0 ? `${String(hours).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/* ----------------------------- 提示条 ----------------------------- */
+
+function hideBanner() {
+  if (bannerTimer) {
+    clearTimeout(bannerTimer);
+    bannerTimer = null;
+  }
+  els.banner.hidden = true;
+}
+
+function showBanner(kind, text, { autoHide = 0 } = {}) {
+  if (bannerTimer) {
+    clearTimeout(bannerTimer);
+    bannerTimer = null;
+  }
+  els.banner.hidden = false;
+  els.banner.dataset.kind = kind;
+  els.bannerIcon.innerHTML = BANNER_ICONS[kind] || BANNER_ICONS.info;
+  els.bannerText.textContent = text;
+  if (autoHide > 0) {
+    bannerTimer = window.setTimeout(() => {
+      bannerTimer = null;
+      els.banner.hidden = true;
+    }, autoHide);
+  }
+}
+
+/* ----------------------------- 预设管理 ----------------------------- */
+
+function computeActivePresetId() {
+  const match = findMatchingPreset(savedPresets, config);
+  return match ? match.id : null;
+}
+
+/** 配置变化后（saveConfig 内调用）轻量同步当前预设的高亮状态。 */
+function syncActivePreset() {
+  if (presetBarMode !== 'list' || !els.presetChips) return;
+  const next = computeActivePresetId();
+  if (next === activePresetId) return;
+  activePresetId = next;
+  els.presetChips.querySelectorAll('.preset-chip').forEach((chip) => {
+    chip.classList.toggle('active', chip.dataset.id === activePresetId);
+  });
+}
+
+function renderPresetChips() {
+  const fragment = document.createDocumentFragment();
+
+  savedPresets.forEach((preset) => {
+    const chip = document.createElement('div');
+    chip.className = 'preset-chip';
+    chip.dataset.id = preset.id;
+    chip.setAttribute('role', 'listitem');
+    if (preset.id === activePresetId) chip.classList.add('active');
+    chip.title = `${preset.name}：${sequenceLabel(preset.steps)} · ${describePreset(preset)}`;
+
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'preset-chip-apply';
+    apply.dataset.action = 'apply';
+    apply.textContent = preset.name;
+    apply.title = `点击套用预设「${preset.name}」`;
+    apply.setAttribute(
+      'aria-label',
+      `套用预设 ${preset.name}（${sequenceLabel(preset.steps)}，${describePreset(preset)}）`
+    );
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'preset-chip-del';
+    del.dataset.action = 'delete';
+    del.title = `删除预设「${preset.name}」`;
+    del.setAttribute('aria-label', `删除预设 ${preset.name}`);
+    del.innerHTML = REMOVE_ICON;
+
+    chip.append(apply, del);
+    fragment.append(chip);
+  });
+
+  if (savedPresets.length === 0) {
+    const empty = document.createElement('span');
+    empty.className = 'preset-empty';
+    empty.id = 'presetEmpty';
+    empty.textContent = '还没有预设，存一组常用按键吧';
+    empty.title = '设置好按键序列与循环次数后，点击右侧“存为预设”即可保存';
+    fragment.append(empty);
+  }
+
+  els.presetChips.replaceChildren(fragment);
+}
+
+/** 预设栏三种状态：列表 / 保存表单 / 删除确认，高度一致，避免弹窗跳动。 */
+function renderPresetBar() {
+  if (presetBarMode === 'confirmDelete' && !findPresetById(savedPresets, pendingDeleteId)) {
+    presetBarMode = 'list';
+    pendingDeleteId = null;
+  }
+  const mode = presetBarMode;
+
+  els.presetListRow.hidden = mode !== 'list';
+  els.presetForm.hidden = mode !== 'save';
+  els.presetConfirm.hidden = mode !== 'confirmDelete';
+
+  if (mode === 'list') {
+    activePresetId = computeActivePresetId();
+    renderPresetChips();
+  } else if (mode === 'confirmDelete') {
+    const target = findPresetById(savedPresets, pendingDeleteId);
+    els.presetConfirmText.textContent = `删除预设「${target.name}」？`;
+  }
+}
+
+function suggestPresetName() {
+  const active = findMatchingPreset(savedPresets, config);
+  if (active) return active.name;
+  return sequenceLabel(config.steps) || '我的预设';
+}
+
+/** 退出保存 / 删除确认状态，回到预设列表（不主动处理焦点）。 */
+function resetPresetBarMode() {
+  if (presetBarMode === 'list') return;
+  presetBarMode = 'list';
+  pendingDeleteId = null;
+  renderPresetBar();
+}
+
+function openPresetSaveForm() {
+  if (initializing || els.controls.disabled) return;
+  if (presetBarMode === 'save') {
+    els.presetNameInput.focus();
+    els.presetNameInput.select();
+    return;
+  }
+
+  blurActiveElement();
+  if (recording) {
+    recording = null;
+    renderSteps();
+  }
+  hideBanner();
+  clearInvalidFields();
+  presetBarMode = 'save';
+  pendingDeleteId = null;
+  els.presetForm.classList.remove('invalid');
+  els.presetNameInput.removeAttribute('aria-invalid');
+  renderPresetBar();
+  els.presetNameInput.value = suggestPresetName();
+  els.presetNameInput.focus();
+  els.presetNameInput.select();
+}
+
+function closePresetForm({ focusSave = false } = {}) {
+  if (presetBarMode !== 'save') return;
+  presetBarMode = 'list';
+  els.presetForm.classList.remove('invalid');
+  els.presetNameInput.removeAttribute('aria-invalid');
+  renderPresetBar();
+  if (focusSave) els.savePresetBtn.focus();
+}
+
+/** 校验当前界面上的按键序列 / 时间 / 循环次数（开始循环与保存预设共用）。 */
+function validateCurrentInputs() {
+  const validation = validateConfig(buildCandidateConfig());
+  if (repeatMode === 'fixed') {
+    if (validation.errors.repeatCount) {
+      validation.errors.repeatCount = FIXED_REPEAT_ERROR;
+    } else if (validation.ok && validation.config.repeatCount < 1) {
+      // 0 在配置层表示“无限”，但在“指定次数”模式下必须至少为 1。
+      validation.ok = false;
+      validation.config = null;
+      validation.errors.repeatCount = FIXED_REPEAT_ERROR;
+    }
+  }
+  return validation;
+}
+
+async function onPresetFormSubmit(event) {
+  event.preventDefault();
+  if (presetBarMode !== 'save' || initializing || els.controls.disabled) return;
+
+  const nameCheck = validatePresetName(els.presetNameInput.value);
+  if (!nameCheck.ok) {
+    els.presetForm.classList.add('invalid');
+    els.presetNameInput.setAttribute('aria-invalid', 'true');
+    showBanner('error', nameCheck.error);
+    els.presetNameInput.focus();
+    els.presetNameInput.select();
+    return;
+  }
+
+  const validation = validateCurrentInputs();
+  if (!validation.ok) {
+    showValidationErrors(validation.errors);
+    return;
+  }
+
+  const result = savePreset(savedPresets, nameCheck.name, validation.config, { now: Date.now() });
+  if (!result.ok) {
+    els.presetForm.classList.add('invalid');
+    els.presetNameInput.setAttribute('aria-invalid', 'true');
+    showBanner('error', result.error || '保存预设失败，请重试。');
+    els.presetNameInput.focus();
+    return;
+  }
+
+  savedPresets = result.list;
+  presetBarMode = 'list';
+  els.presetForm.classList.remove('invalid');
+  els.presetNameInput.removeAttribute('aria-invalid');
+  renderPresetBar();
+
+  try {
+    await persistPresets();
+  } catch (err) {
+    showBanner('error', `预设写入本地存储失败：${err && err.message ? err.message : '请重试'}`);
+    return;
+  }
+
+  const preset = result.preset;
+  showBanner(
+    'success',
+    result.replaced ? `已更新预设「${preset.name}」` : `已保存预设「${preset.name}」`,
+    { autoHide: 4000 }
+  );
+}
+
+function applySavedPreset(id) {
+  if (initializing || els.controls.disabled) return;
+  const preset = findPresetById(savedPresets, id);
+  if (!preset) return;
+
+  const nextConfig = presetConfig(preset);
+  if (!nextConfig) {
+    showBanner('error', `预设「${preset.name}」的设置无效，无法套用。`);
+    return;
+  }
+
+  blurActiveElement();
+  recording = null;
+  config = nextConfig;
+  if (config.repeatCount > 0) {
+    repeatMode = 'fixed';
+    lastFixedCount = config.repeatCount;
+  } else {
+    repeatMode = 'infinite';
+  }
+
+  clearInvalidFields();
+  renderSteps();
+  renderRepeat();
+  saveConfig();
+  renderPresetBar();
+  showBanner('success', `已套用预设「${preset.name}」`, { autoHide: 3500 });
+}
+
+function askDeletePreset(id) {
+  if (initializing || els.controls.disabled) return;
+  const preset = findPresetById(savedPresets, id);
+  if (!preset) return;
+
+  if (recording) {
+    recording = null;
+    renderSteps();
+  }
+  blurActiveElement();
+  hideBanner();
+  clearInvalidFields();
+  presetBarMode = 'confirmDelete';
+  pendingDeleteId = preset.id;
+  renderPresetBar();
+  els.presetCancelDeleteBtn.focus();
+}
+
+async function confirmDeletePreset() {
+  if (presetBarMode !== 'confirmDelete' || initializing || els.controls.disabled) return;
+  const { list, removed } = removePreset(savedPresets, pendingDeleteId);
+  presetBarMode = 'list';
+  pendingDeleteId = null;
+  if (!removed) {
+    renderPresetBar();
+    return;
+  }
+
+  savedPresets = list;
+  renderPresetBar();
+  try {
+    await persistPresets();
+  } catch (err) {
+    showBanner('error', `预设写入本地存储失败：${err && err.message ? err.message : '请重试'}`);
+    return;
+  }
+  showBanner('info', `已删除预设「${removed.name}」`, { autoHide: 3500 });
+}
+
+function cancelPresetInputs({ focusSave = false } = {}) {
+  if (presetBarMode === 'save') {
+    closePresetForm({ focusSave });
+  } else if (presetBarMode === 'confirmDelete') {
+    presetBarMode = 'list';
+    pendingDeleteId = null;
+    renderPresetBar();
+    if (focusSave) els.savePresetBtn.focus();
+  }
+}
+
+function onPresetNameInput() {
+  els.presetForm.classList.remove('invalid');
+  els.presetNameInput.removeAttribute('aria-invalid');
+  hideBanner();
+}
+
+function onPresetChipsClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  const button = target ? target.closest('button[data-action]') : null;
+  if (!button || initializing || els.controls.disabled) return;
+  const chip = button.closest('.preset-chip');
+  const id = chip ? chip.dataset.id : null;
+  if (!id) return;
+
+  if (button.dataset.action === 'apply') applySavedPreset(id);
+  else if (button.dataset.action === 'delete') askDeletePreset(id);
+}
+
+/* ----------------------------- 序列编辑 ----------------------------- */
+
+function buildPresets() {
+  const fragment = document.createDocumentFragment();
+  for (const item of PRESET_LIST) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'preset';
+    button.dataset.preset = item.id;
+    button.textContent = item.chip;
+    button.title = `把 ${item.key.label} 添加到序列末尾`;
+    button.setAttribute('aria-label', `把 ${item.key.label} 添加到序列末尾`);
+    fragment.append(button);
+  }
+  els.presets.replaceChildren(fragment);
+}
+
+function buildKeycaps(label) {
+  const wrap = document.createElement('span');
+  const parts = String(label).split(' + ');
+  wrap.className = parts.length > 2 ? 'keycaps many' : 'keycaps';
+  parts.forEach((part, index) => {
+    if (index > 0) {
+      const plus = document.createElement('span');
+      plus.className = 'plus';
+      plus.setAttribute('aria-hidden', 'true');
+      plus.textContent = '+';
+      wrap.append(plus);
+    }
+    const kbd = document.createElement('kbd');
+    kbd.textContent = part;
+    wrap.append(kbd);
+  });
+  return wrap;
+}
+
+function buildStepField(kind, index, labelText, value, range, step) {
+  const wrap = document.createElement('label');
+  wrap.className = 'step-field';
+  wrap.dataset.field = kind;
+
+  const label = document.createElement('span');
+  label.className = 'f-label';
+  label.textContent = labelText;
+
+  const inputWrap = document.createElement('span');
+  inputWrap.className = 'f-input';
+
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.inputMode = 'numeric';
+  input.min = String(range.min);
+  input.max = String(range.max);
+  input.step = String(step);
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.value = String(value);
+  input.dataset.field = kind === 'hold' ? 'holdMs' : 'gapMs';
+  input.dataset.index = String(index);
+  input.setAttribute(
+    'aria-label',
+    `第 ${index + 1} 个按键的${kind === 'hold' ? '按住时长' : '间隔时间'}（毫秒）`
+  );
+
+  const unit = document.createElement('span');
+  unit.className = 'unit';
+  unit.textContent = 'ms';
+
+  inputWrap.append(input, unit);
+  wrap.append(label, inputWrap);
+  return wrap;
+}
+
+function collectStepsFromDom() {
+  return config.steps.map((step, index) => {
+    const holdEl = els.stepList.querySelector(`input[data-index="${index}"][data-field="holdMs"]`);
+    const gapEl = els.stepList.querySelector(`input[data-index="${index}"][data-field="gapMs"]`);
+    return {
+      holdMs: holdEl ? parseInputNumber(holdEl.value) : step.holdMs,
+      gapMs: gapEl ? parseInputNumber(gapEl.value) : step.gapMs,
+    };
+  });
+}
+
+function updateRate() {
+  const timing = collectStepsFromDom();
+  els.rateBadge.textContent = formatSequenceRate(
+    config.steps.map((step, index) => ({
+      key: step.key,
+      holdMs: timing[index].holdMs,
+      gapMs: timing[index].gapMs,
+    }))
+  );
+}
+
+function renderSteps() {
+  const editingIndex = recording && recording.type === 'edit' ? recording.index : -1;
+  const adding = Boolean(recording && recording.type === 'add');
+  const fragment = document.createDocumentFragment();
+
+  config.steps.forEach((step, index) => {
+    const row = document.createElement('div');
+    row.className = 'step';
+    row.dataset.index = String(index);
+    row.setAttribute('role', 'listitem');
+
+    const head = document.createElement('div');
+    head.className = 'step-head';
+
+    const no = document.createElement('span');
+    no.className = 'step-no';
+    no.textContent = String(index + 1);
+
+    const keyBtn = document.createElement('button');
+    keyBtn.type = 'button';
+    keyBtn.className = 'step-key';
+    keyBtn.dataset.action = 'record';
+    const editing = index === editingIndex;
+    if (editing) {
+      keyBtn.dataset.recording = 'true';
+      keyBtn.title = '请按下新按键（Esc 取消）';
+      keyBtn.setAttribute('aria-label', `正在为第 ${index + 1} 个按键录制新按键，按 Esc 取消`);
+      const hint = document.createElement('span');
+      hint.className = 'edit-hint';
+      const dot = document.createElement('span');
+      dot.className = 'rec-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      hint.append(dot, document.createTextNode('请按下按键…'));
+      keyBtn.append(hint);
+    } else {
+      keyBtn.dataset.recording = 'false';
+      keyBtn.title = `点击重新录制（当前：${step.key.label}）`;
+      keyBtn.setAttribute('aria-label', `第 ${index + 1} 个按键 ${step.key.label}，点击重新录制`);
+      keyBtn.append(buildKeycaps(step.key.label));
+    }
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'step-remove';
+    removeBtn.dataset.action = 'remove';
+    removeBtn.disabled = config.steps.length <= LIMITS.stepCount.min;
+    removeBtn.title = removeBtn.disabled ? '至少保留一个按键' : `删除第 ${index + 1} 个按键`;
+    removeBtn.setAttribute('aria-label', `删除第 ${index + 1} 个按键`);
+    removeBtn.innerHTML = REMOVE_ICON;
+
+    head.append(no, keyBtn, removeBtn);
+
+    const timing = document.createElement('div');
+    timing.className = 'step-timing';
+    timing.append(
+      buildStepField('hold', index, '按住', step.holdMs, LIMITS.holdMs, 10),
+      buildStepField('gap', index, '间隔', step.gapMs, LIMITS.gapMs, 10)
+    );
+
+    row.append(head, timing);
+    fragment.append(row);
+  });
+
+  if (adding) {
+    const ghost = document.createElement('div');
+    ghost.className = 'step step-ghost';
+    ghost.setAttribute('role', 'listitem');
+    const ghostNo = document.createElement('span');
+    ghostNo.className = 'step-no';
+    ghostNo.textContent = '+';
+    const hint = document.createElement('span');
+    hint.className = 'ghost-hint';
+    const dot = document.createElement('span');
+    dot.className = 'rec-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    hint.append(dot, document.createTextNode('按下要添加的按键…'));
+    const timingHint = document.createElement('span');
+    timingHint.className = 'ghost-timing';
+    timingHint.textContent = 'Esc 取消';
+    ghost.append(ghostNo, hint, timingHint);
+    fragment.append(ghost);
+  }
+
+  els.stepList.replaceChildren(fragment);
+
+  const atLimit = config.steps.length >= LIMITS.stepCount.max;
+  els.addStepBtn.dataset.recording = String(adding);
+  els.addStepBtn.setAttribute('aria-pressed', String(adding));
+  els.addStepBtn.disabled = !adding && atLimit;
+  els.addStepLabel.textContent = adding
+    ? '按下按键中…'
+    : (atLimit ? '已达上限' : '添加按键');
+
+  if (adding) {
+    els.seqHint.textContent = '按下新按键即可加入序列 · Esc 取消';
+  } else if (editingIndex >= 0) {
+    els.seqHint.textContent = `按下新按键替换第 ${editingIndex + 1} 个 · Esc 取消`;
+  } else {
+    els.seqHint.textContent = '按序号顺序循环执行';
+  }
+
+  updateRate();
+
+  if (adding) {
+    const ghost = els.stepList.querySelector('.step-ghost');
+    if (ghost && typeof ghost.scrollIntoView === 'function') {
+      ghost.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+function renderRepeat() {
+  const infinite = repeatMode === 'infinite';
+  els.repeatInfinite.classList.toggle('active', infinite);
+  els.repeatFixed.classList.toggle('active', !infinite);
+  els.repeatInfinite.setAttribute('aria-pressed', String(infinite));
+  els.repeatFixed.setAttribute('aria-pressed', String(!infinite));
+  els.countWrap.hidden = infinite;
+  if (!infinite) els.repeatInput.value = String(lastFixedCount);
+}
+
+function clearInvalidFields() {
+  els.stepList.querySelectorAll('.invalid').forEach((el) => el.classList.remove('invalid'));
+  els.stepList.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
+  els.countWrap.classList.remove('invalid');
+  els.repeatInput.removeAttribute('aria-invalid');
+}
+
+function cancelRecording() {
+  if (!recording) return;
+  recording = null;
+  renderSteps();
+}
+
+function removeStep(index) {
+  if (!Number.isInteger(index) || !config.steps[index]) return;
+  if (config.steps.length <= LIMITS.stepCount.min) return;
+  config.steps.splice(index, 1);
+  if (recording && recording.type === 'edit') {
+    if (recording.index === index) recording = null;
+    else if (recording.index > index) recording.index -= 1;
+  }
+  hideBanner();
+  clearInvalidFields();
+  renderSteps();
+  saveConfig();
+}
+
+function applyRecordedKey(key) {
+  const rec = recording;
+  if (!rec) return;
+  recording = null;
+
+  if (rec.type === 'edit') {
+    if (config.steps[rec.index]) config.steps[rec.index].key = key;
+  } else if (config.steps.length < LIMITS.stepCount.max) {
+    const last = config.steps[config.steps.length - 1];
+    config.steps.push({
+      key,
+      holdMs: last ? last.holdMs : DEFAULT_TIMING.holdMs,
+      gapMs: last ? last.gapMs : DEFAULT_TIMING.gapMs,
+    });
+  }
+
+  hideBanner();
+  clearInvalidFields();
+  renderSteps();
+  saveConfig();
+}
+
+/* ----------------------------- 渲染逻辑 ----------------------------- */
+
+function applyLock() {
+  const locked = Boolean(runtime.active || runtime.starting || busyMode !== null || initializing);
+  els.controls.disabled = locked;
+  if (locked && recording) {
+    recording = null;
+    renderSteps();
+  }
+  if (locked && presetBarMode !== 'list') {
+    resetPresetBarMode();
+  }
+}
+
+function renderStatus() {
+  let state = 'idle';
+  let text = '待机中';
+  if (runtime.active) {
+    if (runtime.paused) {
+      state = 'paused';
+      text = '已暂停';
+    } else {
+      state = 'running';
+      text = '运行中';
+    }
+  } else if (busyMode === 'stopping') {
+    state = 'starting';
+    text = '停止中';
+  } else if (runtime.starting || busyMode === 'starting') {
+    state = 'starting';
+    text = '启动中';
+  }
+  els.statusPill.dataset.state = state;
+  els.statusText.textContent = text;
+}
+
+function renderAction() {
+  let mode = 'start';
+  let label = '开始循环';
+  let disabled = false;
+  let altMode = null;
+  let altLabel = '';
+
+  if (busyMode === 'starting' || (runtime.starting && busyMode === null)) {
+    mode = 'busy';
+    label = '正在启动…';
+    disabled = true;
+  } else if (busyMode === 'stopping') {
+    mode = 'busy';
+    label = '正在停止…';
+    disabled = true;
+  } else if (runtime.active && runtime.paused) {
+    mode = 'resume';
+    label = '继续循环';
+    altMode = 'stop';
+    altLabel = '停止';
+  } else if (runtime.active) {
+    mode = 'stop';
+    label = '停止循环';
+    altMode = 'pause';
+    altLabel = '暂停';
+  }
+
+  if (initializing) disabled = true;
+
+  els.actionBtn.dataset.mode = mode;
+  els.actionBtn.disabled = disabled;
+  els.actionLabel.textContent = label;
+
+  if (altMode) {
+    els.altBtn.hidden = false;
+    els.altBtn.dataset.mode = altMode;
+    els.altLabel.textContent = altLabel;
+    els.altBtn.setAttribute('aria-label', altMode === 'pause' ? '暂停循环（等同于按 Esc）' : '停止循环');
+  } else {
+    els.altBtn.hidden = true;
+  }
+}
+
+function renderLiveSeq(labels, currentIndex, paused) {
+  const key = `${labels.join('|')}#${currentIndex}#${paused}`;
+  if (key === lastLiveSeqKey) return;
+  lastLiveSeqKey = key;
+
+  const fragment = document.createDocumentFragment();
+  labels.forEach((label, index) => {
+    if (index > 0) {
+      const arrow = document.createElement('span');
+      arrow.className = 'live-arrow';
+      arrow.textContent = '→';
+      fragment.append(arrow);
+    }
+    const chip = document.createElement('kbd');
+    chip.className = 'live-chip';
+    if (index === currentIndex) chip.classList.add('current');
+    else if (index < currentIndex) chip.classList.add('done');
+    chip.textContent = label;
+    fragment.append(chip);
+  });
+  els.liveSeq.replaceChildren(fragment);
+}
+
+function cycleText() {
+  const cycles = Number(runtime.cycles) || 0;
+  const repeat = Number(runtime.repeatCount) || 0;
+  const current = cycles + 1;
+  if (runtime.paused) return `已暂停 · 第 ${current} 轮`;
+  if (repeat > 0) return `第 ${Math.min(current, repeat)} / ${repeat} 轮`;
+  return `第 ${current} 轮`;
+}
+
+function renderLive() {
+  const show = Boolean(runtime.active);
+  els.livePanel.hidden = !show;
+
+  if (!show) {
+    lastRenderedCount = -1;
+    lastLiveSeqKey = '';
+    els.liveSeq.replaceChildren();
+    return;
+  }
+
+  const paused = Boolean(runtime.paused);
+  els.livePanel.dataset.paused = String(paused);
+  els.liveTitle.textContent = paused ? '已暂停' : '正在循环';
+  if (runtime.keyLabel) els.liveKey.textContent = runtime.keyLabel;
+
+  const startedAt = Number(runtime.startedAt) || Date.now();
+  els.liveTime.textContent = formatElapsed(Date.now() - startedAt);
+
+  renderLiveSeq(
+    Array.isArray(runtime.stepLabels) ? runtime.stepLabels : [],
+    Number(runtime.stepIndex) || 0,
+    paused
+  );
+
+  const count = Number(runtime.count) || 0;
+  if (count !== lastRenderedCount) {
+    if (lastRenderedCount !== -1) {
+      els.liveCount.classList.remove('pop');
+      void els.liveCount.offsetWidth;
+      els.liveCount.classList.add('pop');
+    }
+    els.liveCount.textContent = String(count);
+    lastRenderedCount = count;
+  }
+
+  els.liveRate.textContent = formatSequenceRate(config.steps);
+  els.livePhase.textContent = cycleText();
+}
+
+function presentResult(result) {
+  const count = Number(result.count) || 0;
+  switch (result.reason) {
+    case 'completed':
+      showBanner('success', `循环完成 · 共发送 ${count} 次`, { autoHide: 5000 });
+      break;
+    case 'tab_closed':
+      showBanner('info', `目标标签页已关闭 · 循环已停止，共发送 ${count} 次`, { autoHide: 5000 });
+      break;
+    case 'error':
+    case 'detached':
+      showBanner('error', result.error || '循环意外中断，请重试。');
+      break;
+    case 'user':
+    default:
+      showBanner('info', `已停止 · 共发送 ${count} 次`, { autoHide: 4000 });
+      break;
+  }
+}
+
+function handleResultOnIdle(prev) {
+  if (runtime.active || runtime.starting) return;
+  const result = runtime.lastResult;
+  if (!result) return;
+
+  const resultKey = `${result.endedAt}:${result.reason}:${result.count}`;
+  if (shownResultKey === resultKey) return;
+
+  const wasRunning = Boolean(prev && (prev.active || prev.starting));
+  const age = Math.max(0, Date.now() - Number(result.endedAt || 0));
+  const isError = result.reason === 'error' || result.reason === 'detached';
+  const freshWindow = isError ? 5 * 60 * 1000 : 6000;
+
+  if (!wasRunning && age > freshWindow) {
+    shownResultKey = resultKey;
+    return;
+  }
+
+  shownResultKey = resultKey;
+  presentResult(result);
+}
+
+function applyRuntime(nextState) {
+  const prev = runtime;
+  runtime = nextState || emptyRuntimeState();
+
+  if ((runtime.active || runtime.starting) && recording) {
+    recording = null;
+  }
+
+  applyLock();
+  renderStatus();
+  renderLive();
+  renderAction();
+  handleResultOnIdle(prev);
+}
+
+function setBusy(mode) {
+  busyMode = mode;
+  if (mode !== null) refreshSeq += 1; // 使进行中的状态轮询结果失效
+  applyLock();
+  renderStatus();
+  renderAction();
+}
+
+/* ----------------------------- 状态同步 ----------------------------- */
+
+async function refreshState() {
+  const seq = ++refreshSeq;
+  try {
+    const res = await sendMessage({ type: 'GET_STATE' });
+    if (seq !== refreshSeq) return;
+    if (busyMode !== null) return;
+    if (res && res.ok && res.state) applyRuntime(res.state);
+  } catch (_) {
+    // 后台短暂唤醒或弹窗正在关闭：忽略，下一轮重试。
+  }
+}
+
+function onVisibilityOrFocus() {
+  if (busyMode === null) refreshState();
+}
+
+/* ----------------------------- 按键录制 ----------------------------- */
+
+function onStepListClick(event) {
+  if (initializing || els.controls.disabled) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const button = target ? target.closest('button[data-action]') : null;
+  if (!button) return;
+
+  resetPresetBarMode();
+
+  const action = button.dataset.action;
+  const row = button.closest('.step[data-index]');
+  const index = row ? Number(row.dataset.index) : -1;
+
+  if (action === 'remove') {
+    removeStep(index);
+    return;
+  }
+
+  if (action === 'record') {
+    if (!Number.isInteger(index) || !config.steps[index]) return;
+    if (recording && recording.type === 'edit' && recording.index === index) {
+      cancelRecording();
+      return;
+    }
+    blurActiveElement();
+    hideBanner();
+    clearInvalidFields();
+    recording = { type: 'edit', index };
+    renderSteps();
+  }
+}
+
+function onAddStepClick() {
+  if (initializing || els.controls.disabled) return;
+  resetPresetBarMode();
+  if (recording && recording.type === 'add') {
+    cancelRecording();
+    return;
+  }
+  if (config.steps.length >= LIMITS.stepCount.max) {
+    showBanner('error', `最多支持 ${LIMITS.stepCount.max} 个按键，请先删除一个再添加。`);
+    return;
+  }
+  blurActiveElement();
+  hideBanner();
+  clearInvalidFields();
+  recording = { type: 'add' };
+  renderSteps();
+}
+
+function onPresetClick(event) {
+  const button = event.target instanceof Element ? event.target.closest('button[data-preset]') : null;
+  if (!button || initializing || els.controls.disabled) return;
+
+  const key = getPresetKey(button.dataset.preset);
+  if (!key) return;
+  resetPresetBarMode();
+  if (config.steps.length >= LIMITS.stepCount.max) {
+    showBanner('error', `最多支持 ${LIMITS.stepCount.max} 个按键，请先删除一个再添加。`);
+    return;
+  }
+
+  const last = config.steps[config.steps.length - 1];
+  config.steps.push({
+    key,
+    holdMs: last ? last.holdMs : DEFAULT_TIMING.holdMs,
+    gapMs: last ? last.gapMs : DEFAULT_TIMING.gapMs,
+  });
+  blurActiveElement();
+  recording = null;
+  hideBanner();
+  clearInvalidFields();
+  renderSteps();
+  saveConfig();
+}
+
+function onWindowKeyDown(event) {
+  if (recording) {
+    // 录制期间独占键盘输入，避免空格 / 回车 / Tab 等触发弹窗控件行为。
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    if (event.repeat) return;
+
+    if (event.key === 'Escape') {
+      cancelRecording();
+      return;
+    }
+
+    if (isModifierOnlyKey(event.key)) {
+      els.seqHint.textContent = '继续按下主键（可搭配 Ctrl / Shift / Alt）';
+      return;
+    }
+
+    const key = keyFromKeyboardEvent(event);
+    if (!key) {
+      els.seqHint.textContent = '这个按键暂不支持，请换一个';
+      return;
+    }
+
+    applyRecordedKey(key);
+    return;
+  }
+
+  // 预设保存 / 删除确认状态下按 Esc：退出该状态，不关闭弹窗、不影响运行。
+  if (event.key === 'Escape' && (presetBarMode === 'save' || presetBarMode === 'confirmDelete')) {
+    event.preventDefault();
+    event.stopPropagation();
+    cancelPresetInputs({ focusSave: true });
+    return;
+  }
+
+  // 运行中（或已暂停）在弹窗内按 Esc：与页面内 Esc 一致，切换暂停 / 继续，弹窗保持打开。
+  if (event.key === 'Escape' && runtime.active) {
+    event.preventDefault();
+    togglePauseFromPopup();
+    return;
+  }
+
+  // 启动阶段在弹窗内按 Esc：取消启动并关闭弹窗。
+  if (event.key === 'Escape' && (runtime.starting || busyMode === 'starting')) {
+    event.preventDefault();
+    try {
+      chrome.runtime.sendMessage({ type: 'STOP' }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {
+      // 忽略关闭瞬间的连接异常。
+    }
+    window.close();
+  }
+}
+
+/* ----------------------------- 表单交互 ----------------------------- */
+
+function onStepListInput(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const index = Number(input.dataset.index);
+  const field = input.dataset.field;
+  if (!Number.isInteger(index) || !config.steps[index]) return;
+  if (field !== 'holdMs' && field !== 'gapMs') return;
+
+  hideBanner();
+  const value = parseInputNumber(input.value);
+  const range = field === 'holdMs' ? LIMITS.holdMs : LIMITS.gapMs;
+  const wrap = input.closest('.step-field');
+  if (isIntegerInRange(value, range)) {
+    config.steps[index][field] = value;
+    if (wrap) wrap.classList.remove('invalid');
+    input.removeAttribute('aria-invalid');
+    saveConfig();
+  }
+  updateRate();
+}
+
+function onStepListFocusIn(event) {
+  const input = event.target;
+  if (input instanceof HTMLInputElement && input.type === 'number') input.select();
+}
+
+function onStepListFocusOut(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const index = Number(input.dataset.index);
+  const field = input.dataset.field;
+  if (!Number.isInteger(index) || !config.steps[index]) return;
+  if (field !== 'holdMs' && field !== 'gapMs') return;
+
+  const value = parseInputNumber(input.value);
+  const range = field === 'holdMs' ? LIMITS.holdMs : LIMITS.gapMs;
+  const wrap = input.closest('.step-field');
+  if (isIntegerInRange(value, range)) {
+    input.value = String(value);
+    config.steps[index][field] = value;
+    if (wrap) wrap.classList.remove('invalid');
+    input.removeAttribute('aria-invalid');
+    saveConfig();
+  } else if (wrap) {
+    wrap.classList.add('invalid');
+    input.setAttribute('aria-invalid', 'true');
+  }
+  updateRate();
+}
+
+function setRepeatMode(mode) {
+  if (initializing || els.controls.disabled || repeatMode === mode) return;
+
+  if (repeatMode === 'fixed') {
+    const current = parseInputNumber(els.repeatInput.value);
+    if (isIntegerInRange(current, { min: 1, max: LIMITS.repeatCount.max })) {
+      lastFixedCount = current;
+    }
+  }
+
+  repeatMode = mode;
+  if (mode === 'infinite') config.repeatCount = 0;
+  else config.repeatCount = lastFixedCount;
+
+  els.countWrap.classList.remove('invalid');
+  els.repeatInput.removeAttribute('aria-invalid');
+  hideBanner();
+  renderRepeat();
+  saveConfig();
+}
+
+function onRepeatInput() {
+  hideBanner();
+  const value = parseInputNumber(els.repeatInput.value);
+  if (isIntegerInRange(value, { min: 1, max: LIMITS.repeatCount.max })) {
+    lastFixedCount = value;
+    config.repeatCount = value;
+    els.countWrap.classList.remove('invalid');
+    els.repeatInput.removeAttribute('aria-invalid');
+    saveConfig();
+  }
+}
+
+function onRepeatBlur() {
+  // 切换到“无限循环”会隐藏输入框，隐藏聚焦元素时触发的 blur 不应重新标红。
+  if (repeatMode !== 'fixed') return;
+  const value = parseInputNumber(els.repeatInput.value);
+  if (isIntegerInRange(value, { min: 1, max: LIMITS.repeatCount.max })) {
+    els.repeatInput.value = String(value);
+    lastFixedCount = value;
+    config.repeatCount = value;
+    els.countWrap.classList.remove('invalid');
+    els.repeatInput.removeAttribute('aria-invalid');
+    saveConfig();
+  } else {
+    els.countWrap.classList.add('invalid');
+    els.repeatInput.setAttribute('aria-invalid', 'true');
+  }
+}
+
+function buildCandidateConfig() {
+  const timing = collectStepsFromDom();
+  return {
+    steps: config.steps.map((step, index) => ({
+      key: step.key,
+      holdMs: timing[index].holdMs,
+      gapMs: timing[index].gapMs,
+    })),
+    repeatCount: repeatMode === 'fixed' ? parseInputNumber(els.repeatInput.value) : 0,
+  };
+}
+
+function showValidationErrors(errors) {
+  clearInvalidFields();
+
+  let focusTarget = null;
+  const stepErrors = Array.isArray(errors.steps) ? errors.steps : [];
+  stepErrors.forEach((stepErr, index) => {
+    if (!stepErr || Object.keys(stepErr).length === 0) return;
+    const row = els.stepList.querySelector(`.step[data-index="${index}"]`);
+    if (!row) return;
+
+    if (stepErr.key) {
+      const keyBtn = row.querySelector('.step-key');
+      if (keyBtn) {
+        keyBtn.classList.add('invalid');
+        keyBtn.setAttribute('aria-invalid', 'true');
+        if (!focusTarget) focusTarget = keyBtn;
+      }
+    }
+    for (const [fieldName, kind] of [['holdMs', 'hold'], ['gapMs', 'gap']]) {
+      if (!stepErr[fieldName]) continue;
+      const wrap = row.querySelector(`.step-field[data-field="${kind}"]`);
+      const input = wrap ? wrap.querySelector('input') : null;
+      if (wrap) wrap.classList.add('invalid');
+      if (input) {
+        input.setAttribute('aria-invalid', 'true');
+        if (!focusTarget) focusTarget = input;
+      }
+    }
+  });
+
+  if (errors.repeatCount) {
+    els.countWrap.classList.add('invalid');
+    els.repeatInput.setAttribute('aria-invalid', 'true');
+    if (!focusTarget) focusTarget = els.repeatInput;
+  }
+
+  showBanner('error', firstValidationError(errors) || '请检查循环设置。');
+
+  if (focusTarget) {
+    focusTarget.focus();
+    if (focusTarget instanceof HTMLInputElement) focusTarget.select();
+  }
+}
+
+/* ----------------------------- 启动 / 停止 / 暂停 ----------------------------- */
+
+async function getActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return tabs && tabs[0] ? tabs[0] : null;
+}
+
+async function handleStart() {
+  if (initializing || busyMode !== null || runtime.active || runtime.starting) return;
+
+  hideBanner();
+  resetPresetBarMode();
+  const hadRecording = Boolean(recording);
+  recording = null;
+
+  const validation = validateCurrentInputs();
+  if (!validation.ok) {
+    // 保留用户输入的错误值（只标红并提示），仅在结束录制状态时重绘步骤列表。
+    if (hadRecording) renderSteps();
+    showValidationErrors(validation.errors);
+    return;
+  }
+
+  config = validation.config;
+  if (repeatMode === 'fixed') lastFixedCount = config.repeatCount;
+  clearInvalidFields();
+  renderSteps();
+  renderRepeat();
+  saveConfig();
+
+  setBusy('starting');
+  try {
+    const tab = await getActiveTab();
+    if (!tab || !Number.isInteger(tab.id)) {
+      throw new Error('找不到当前标签页，请切换到普通网页后重试。');
+    }
+
+    const res = await sendMessage({ type: 'START', tabId: tab.id, config });
+    if (!res || !res.ok) {
+      busyMode = null;
+      applyLock();
+      renderStatus();
+      renderAction();
+      showBanner('error', (res && res.error) || '启动失败，请重试。');
+      return;
+    }
+
+    busyMode = null;
+    applyRuntime(res.state);
+  } catch (err) {
+    busyMode = null;
+    applyLock();
+    renderStatus();
+    renderAction();
+    showBanner('error', err && err.message ? err.message : '启动失败，请重试。');
+  }
+}
+
+async function handleStop() {
+  if (initializing || busyMode !== null) return;
+  if (!runtime.active && !runtime.starting) return;
+
+  setBusy('stopping');
+  try {
+    const res = await sendMessage({ type: 'STOP' });
+    busyMode = null;
+    if (res && res.state) {
+      applyRuntime(res.state);
+    } else {
+      applyLock();
+      renderStatus();
+      renderAction();
+      await refreshState();
+    }
+  } catch (err) {
+    busyMode = null;
+    applyLock();
+    renderStatus();
+    renderAction();
+    showBanner('error', `停止失败：${err && err.message ? err.message : '请重试'}。`);
+  }
+}
+
+async function handleResume() {
+  if (initializing || busyMode !== null || !runtime.active || !runtime.paused) return;
+  try {
+    const res = await sendMessage({ type: 'RESUME' });
+    if (res && res.state) applyRuntime(res.state);
+  } catch (err) {
+    showBanner('error', `继续失败：${err && err.message ? err.message : '请重试'}。`);
+  }
+}
+
+async function togglePauseFromPopup() {
+  if (busyMode !== null || !runtime.active) return;
+  try {
+    const res = await sendMessage({ type: 'TOGGLE_PAUSE' });
+    if (res && res.state) applyRuntime(res.state);
+  } catch (_) {
+    // 忽略瞬时通信失败，下一轮轮询会同步状态。
+  }
+}
+
+async function onAltClick() {
+  if (initializing || busyMode !== null || !runtime.active) return;
+  if (runtime.paused) {
+    handleStop();
+    return;
+  }
+  try {
+    const res = await sendMessage({ type: 'PAUSE' });
+    if (res && res.state) applyRuntime(res.state);
+  } catch (err) {
+    showBanner('error', `暂停失败：${err && err.message ? err.message : '请重试'}。`);
+  }
+}
+
+function onActionClick() {
+  if (initializing || busyMode !== null) return;
+  if (runtime.active) {
+    if (runtime.paused) handleResume();
+    else handleStop();
+  } else {
+    handleStart();
+  }
+}
+
+/* ------------------------------- 初始化 ------------------------------- */
+
+function bindEvents() {
+  els.stepList.addEventListener('click', onStepListClick);
+  els.stepList.addEventListener('input', onStepListInput);
+  els.stepList.addEventListener('focusin', onStepListFocusIn);
+  els.stepList.addEventListener('focusout', onStepListFocusOut);
+  els.addStepBtn.addEventListener('click', onAddStepClick);
+  els.presets.addEventListener('click', onPresetClick);
+
+  els.savePresetBtn.addEventListener('click', openPresetSaveForm);
+  els.presetChips.addEventListener('click', onPresetChipsClick);
+  els.presetForm.addEventListener('submit', onPresetFormSubmit);
+  els.presetCancelBtn.addEventListener('click', () => closePresetForm({ focusSave: true }));
+  els.presetConfirmBtn.addEventListener('click', confirmDeletePreset);
+  els.presetCancelDeleteBtn.addEventListener('click', () => cancelPresetInputs({ focusSave: true }));
+  els.presetNameInput.addEventListener('input', onPresetNameInput);
+
+  els.repeatInfinite.addEventListener('click', () => setRepeatMode('infinite'));
+  els.repeatFixed.addEventListener('click', () => setRepeatMode('fixed'));
+  els.repeatInput.addEventListener('input', onRepeatInput);
+  els.repeatInput.addEventListener('blur', onRepeatBlur);
+  els.repeatInput.addEventListener('focus', (event) => event.target.select());
+
+  els.actionBtn.addEventListener('click', onActionClick);
+  els.altBtn.addEventListener('click', onAltClick);
+  els.bannerClose.addEventListener('click', hideBanner);
+
+  window.addEventListener('keydown', onWindowKeyDown, true);
+  window.addEventListener('focus', onVisibilityOrFocus);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') onVisibilityOrFocus();
+  });
+  window.addEventListener('pagehide', () => {
+    if (pollTimer) clearInterval(pollTimer);
+    if (bannerTimer) clearTimeout(bannerTimer);
+  });
+}
+
+async function init() {
+  buildPresets();
+  bindEvents();
+
+  await loadConfig();
+  await loadPresets();
+  renderSteps();
+  renderRepeat();
+  renderPresetBar();
+  applyLock();
+  renderStatus();
+  renderAction();
+
+  await refreshState();
+  initializing = false;
+  applyLock();
+  renderAction();
+
+  pollTimer = window.setInterval(refreshState, 200);
+}
+
+init();

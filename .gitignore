@@ -1,0 +1,13 @@
+# WorkBuddy 本地数据
+.workbuddy/
+*.miora
+.tmp/
+.tmp-*
+
+# 构建产物：压缩包通过 GitHub Releases 发布
+auto-keypress-v*.zip
+
+# 依赖与系统文件
+node_modules/
+.DS_Store
+Thumbs.db
