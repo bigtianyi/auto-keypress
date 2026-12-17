@@ -14,7 +14,7 @@
  * 依赖最低 Chrome 118：活跃的调试器会话会保持 Service Worker 存活。
  */
 
-import { buildDispatchEvents } from './keymap.js';
+import { buildDispatchEvents, getReloadShortcut } from './keymap.js';
 import { validateConfig, firstValidationError, sequenceLabel } from './config.js';
 
 const DEBUGGER_VERSION = '1.3';
@@ -231,19 +231,31 @@ async function runSession(s) {
       const stepIndex = s.stepIndex;
       const step = steps[stepIndex];
       const events = s.stepEvents[stepIndex];
+      const reload = s.stepReloads[stepIndex];
 
       s.phase = 'pressing';
-      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', events.keyDown);
-      s.down = true;
-      if (s.stopReason) break;
+      if (reload) {
+        // F5 / Ctrl+R 等刷新快捷键：CDP 键盘事件只能交给网页，无法稳定触发浏览器刷新，
+        // 因此改用 Page.reload 直接重载目标标签页；该步骤没有“按住 / 抬起”过程。
+        await chrome.debugger.sendCommand(
+          { tabId },
+          'Page.reload',
+          { ignoreCache: Boolean(reload.ignoreCache) }
+        );
+        s.count += 1;
+      } else {
+        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', events.keyDown);
+        s.down = true;
+        if (s.stopReason) break;
 
-      s.phase = 'hold';
-      await waitInterruptible(s, step.holdMs);
+        s.phase = 'hold';
+        await waitInterruptible(s, step.holdMs);
 
-      // 无论是正常保持结束、暂停还是停止，都必须抬起按键并计入已发送次数。
-      await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', events.keyUp);
-      s.down = false;
-      s.count += 1;
+        // 无论是正常保持结束、暂停还是停止，都必须抬起按键并计入已发送次数。
+        await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', events.keyUp);
+        s.down = false;
+        s.count += 1;
+      }
 
       if (s.stopReason) break;
 
@@ -380,10 +392,12 @@ async function startSession(rawTabId, rawConfig) {
     }
 
     const stepEvents = config.steps.map((step) => buildDispatchEvents(step.key));
+    const stepReloads = config.steps.map((step) => getReloadShortcut(step.key));
     const s = {
       tabId,
       config,
       stepEvents,
+      stepReloads,
       count: 0,
       cycles: 0,
       stepIndex: 0,

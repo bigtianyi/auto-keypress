@@ -621,6 +621,9 @@ async function main() {
             keyInvalid: keyBtn.classList.contains('invalid'),
             hold: holdInput ? holdInput.value : null,
             gap: gapInput ? gapInput.value : null,
+            reload: row.classList.contains('step-reload'),
+            reloadTag: keyBtn.querySelector('.step-tag') ? keyBtn.querySelector('.step-tag').textContent : null,
+            actionText: row.querySelector('.step-action .f-value') ? row.querySelector('.step-action .f-value').textContent : null,
             holdInvalid: holdWrap ? holdWrap.classList.contains('invalid') : false,
             gapInvalid: gapWrap ? gapWrap.classList.contains('invalid') : false,
             removeDisabled: removeBtn ? removeBtn.disabled : false,
@@ -1717,6 +1720,112 @@ async function main() {
         const ups = trustedEvents().filter((r) => r.event.type === 'keyup' && r.event.code === code).length;
         assert.equal(ups, downs, `${code} 的 keydown 与 keyup 数量应一致，不能卡键`);
       }
+    });
+
+    await check('F5 刷新快捷键：UI 显示刷新动作、不再有按住输入框；循环真正重载页面 2 次且不派发键盘事件，自动完成后提示', async () => {
+      await setConfig([{ key: { code: 'F5', key: 'F5', keyCode: 116 }, hold: 500, gap: 500 }], 2);
+
+      const ui0 = await popupUiState();
+      assert.equal(ui0.stepCount, 1);
+      assert.deepEqual(ui0.steps[0].keycaps, ['F5']);
+      assert.equal(ui0.steps[0].reload, true);
+      assert.equal(ui0.steps[0].reloadTag, '刷新');
+      assert.equal(ui0.steps[0].actionText, '刷新页面');
+      assert.equal(ui0.steps[0].hold, null, '刷新步骤不显示按住输入框');
+      assert.equal(ui0.steps[0].gap, '500');
+      assert.equal(ui0.rate, '约 2.0 次/秒', '刷新步骤的按住时长不计入频率');
+      assert.equal(ui0.repeatFixedActive, true);
+      assert.equal(ui0.repeat, '2');
+      const idleShot = await screenshot('09-f5-step');
+      console.log(`        f5 step screenshot: ${path.relative(ROOT, idleShot.file)} (height ${idleShot.height} css px)`);
+
+      const readyBefore = clientReports().filter((r) => r.kind === 'ready').length;
+      const keyDownBefore = trustedEvents().filter((r) => r.event.type === 'keydown').length;
+
+      await startFromPopup();
+      const done = await waitUntil(async () => {
+        const state = await getSWState();
+        return state && !state.active && state.lastResult ? state : null;
+      }, { timeout: 12000, label: 'F5 reload session completed' });
+
+      assert.equal(done.lastResult.reason, 'completed');
+      assert.equal(done.lastResult.count, 2);
+      assert.equal(done.lastResult.cycles, 2);
+      assert.equal(done.lastResult.error, null);
+      assert.equal(await getBadge(), '');
+
+      const readyAfter = clientReports().filter((r) => r.kind === 'ready').length;
+      assert.equal(readyAfter - readyBefore, 2, 'F5 应真实重载页面 2 次');
+      const keyDownAfter = trustedEvents().filter((r) => r.event.type === 'keydown').length;
+      assert.equal(keyDownAfter, keyDownBefore, '刷新步骤不应再向页面派发键盘事件');
+
+      await waitUntil(async () => {
+        const ui = await popupUiState();
+        return ui.statusState === 'idle' && ui.bannerHidden === false && /循环完成/.test(ui.bannerText);
+      }, { label: 'F5 completed banner' });
+      const ui = await popupUiState();
+      assert.match(ui.bannerText, /循环完成 · 共发送 2 次/);
+      assert.equal(ui.actionMode, 'start');
+      assert.equal(ui.controlsDisabled, false);
+    });
+
+    await check('F5 刷新循环中按 Esc 暂停 / 继续：暂停期间不再重载页面，继续后恢复刷新，停止后清理干净', async () => {
+      await setConfig([{ key: { code: 'F5', key: 'F5', keyCode: 116 }, hold: 10, gap: 800 }], 0);
+
+      // 在另一个网页标签页中发送真实 Esc（content script 注入到所有网页）
+      const f5EscTab = await createTarget(`http://127.0.0.1:${httpPort}/target.html?client=f5-esc`);
+      await waitUntil(
+        async () => evalIn(cdp, f5EscTab.sessionId, `document.readyState === 'complete' && !!document.getElementById('box')`),
+        { label: 'F5 Esc tab ready' }
+      );
+      await waitUntil(() => clientReports('f5-esc').some((r) => r.kind === 'ready'), { label: 'F5 Esc tab reported ready' });
+
+      const readyBefore = clientReports().filter((r) => r.kind === 'ready').length;
+      await startFromPopup();
+      await waitUntil(
+        () => clientReports().filter((r) => r.kind === 'ready').length >= readyBefore + 2,
+        { timeout: 6000, label: 'two F5 reloads before pause' }
+      );
+
+      // 在另一个网页标签页按真实 Esc 暂停
+      await activate(f5EscTab);
+      await dispatchKey(f5EscTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && state.paused ? state : null;
+      }, { timeout: 3000, label: 'paused F5 loop' });
+      assert.equal(await getBadge(), 'II');
+
+      await sleep(150);
+      const pausedReady = clientReports().filter((r) => r.kind === 'ready').length;
+      await sleep(900);
+      assert.equal(
+        clientReports().filter((r) => r.kind === 'ready').length,
+        pausedReady,
+        '暂停期间不应继续重载页面'
+      );
+
+      // 再按 Esc 继续，等待下一次重载发生
+      await dispatchKey(f5EscTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && !state.paused ? state : null;
+      }, { timeout: 3000, label: 'resumed F5 loop' });
+      await waitUntil(
+        () => clientReports().filter((r) => r.kind === 'ready').length > pausedReady,
+        { timeout: 5000, label: 'reload after resume' }
+      );
+
+      await activate(popup);
+      await waitUntil(async () => (await popupUiState()).actionMode === 'stop', { label: 'F5 running UI' });
+      await pEval(`document.getElementById('actionBtn').click(); true`);
+      const idle = await waitUntil(async () => {
+        const state = await getSWState();
+        return state && !state.active && state.lastResult ? state : null;
+      }, { timeout: 5000, label: 'F5 user stop' });
+      assert.equal(idle.lastResult.reason, 'user');
+      assert.equal(idle.lastResult.error, null);
+      assert.equal(await getBadge(), '');
     });
 
     console.log('\n[4] 深色模式与收尾检查');

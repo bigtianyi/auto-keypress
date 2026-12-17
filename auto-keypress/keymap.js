@@ -239,6 +239,36 @@ export function keysEqual(a, b) {
 }
 
 /**
+ * 识别浏览器级“刷新页面”快捷键：F5 / Shift+F5 / Ctrl+F5 / Ctrl+R / Ctrl+Shift+R / Meta+R。
+ *
+ * 为什么需要单独识别：CDP 的 Input.dispatchKeyEvent 只能把按键事件送到网页渲染进程，
+ * F5、Ctrl+R 这类刷新属于浏览器 UI 层的加速键，不经过网页的默认行为，普通按键派发
+ * 只会让页面收到 keydown/keyup，并不会稳定触发刷新。因此这些快捷键在后台改由
+ * Page.reload 执行，保证每一次都真正重载页面。
+ *
+ * @returns {{type: 'reload', ignoreCache: boolean} | null}
+ */
+export function getReloadShortcut(rawKey) {
+  const key = sanitizeKey(rawKey);
+  if (!key) return null;
+  const { ctrl, alt, meta, shift } = key.modifiers;
+  if (alt) return null;
+
+  const isF5 = key.code === 'F5' || key.key === 'F5';
+  if (isF5) {
+    if (meta) return null;
+    // 与 Chrome 一致：F5 普通刷新；Shift+F5、Ctrl+F5 忽略缓存强制刷新。
+    return { type: 'reload', ignoreCache: Boolean(shift || ctrl) };
+  }
+
+  const isR = key.code === 'KeyR' || String(key.key).toLowerCase() === 'r';
+  if (isR && (ctrl || meta)) {
+    return { type: 'reload', ignoreCache: Boolean(shift) };
+  }
+  return null;
+}
+
+/**
  * 生成 CDP Input.dispatchKeyEvent 的按下 / 抬起参数。
  * 可打印字符使用 keyDown + text（浏览器会进一步生成 char 事件）；
  * 其余按键（方向键、Tab、F 键等）使用 rawKeyDown。

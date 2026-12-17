@@ -11,7 +11,7 @@
  * 再等待 gapMs，然后处理下一个按键；一轮的最后一个按键间隔结束后回到第 1 个按键。
  */
 
-import { getPresetKey, sanitizeKey } from './keymap.js';
+import { getPresetKey, sanitizeKey, getReloadShortcut } from './keymap.js';
 
 export const LIMITS = Object.freeze({
   stepCount: Object.freeze({ min: 1, max: 12 }),
@@ -202,17 +202,31 @@ export function formatRate(holdMs, gapMs) {
 }
 
 /**
+ * 单个步骤的耗时构成。F5 / Ctrl+R 等刷新快捷键由浏览器直接重载页面，
+ * 没有“按住”过程，耗时只算间隔时间。
+ */
+function stepTiming(step) {
+  const isReload = Boolean(step && getReloadShortcut(step.key));
+  const gap = Number(step && step.gapMs);
+  if (!Number.isFinite(gap) || gap < 0) return null;
+  if (isReload) return { hold: 0, gap };
+  const hold = Number(step && step.holdMs);
+  if (!Number.isFinite(hold) || hold <= 0) return null;
+  return { hold, gap };
+}
+
+/**
  * 整个按键序列的速率（次/秒，按键次数口径）：
  * 一轮耗时 = Σ(holdMs + gapMs)，每秒按键次数 = 按键个数 × 1000 / 一轮耗时。
+ * 刷新快捷键步骤的按住时长不计入（实际不执行按住）。
  */
 export function estimateSequenceRate(steps) {
   if (!Array.isArray(steps) || steps.length === 0) return null;
   let totalMs = 0;
   for (const step of steps) {
-    const hold = Number(step && step.holdMs);
-    const gap = Number(step && step.gapMs);
-    if (!Number.isFinite(hold) || !Number.isFinite(gap) || hold <= 0 || gap < 0) return null;
-    totalMs += hold + gap;
+    const timing = stepTiming(step);
+    if (!timing) return null;
+    totalMs += timing.hold + timing.gap;
   }
   if (totalMs <= 0) return null;
   const rate = (steps.length * 1000) / totalMs;
@@ -228,10 +242,9 @@ export function estimateCycleMs(steps) {
   if (!Array.isArray(steps) || steps.length === 0) return null;
   let totalMs = 0;
   for (const step of steps) {
-    const hold = Number(step && step.holdMs);
-    const gap = Number(step && step.gapMs);
-    if (!Number.isFinite(hold) || !Number.isFinite(gap) || hold <= 0 || gap < 0) return null;
-    totalMs += hold + gap;
+    const timing = stepTiming(step);
+    if (!timing) return null;
+    totalMs += timing.hold + timing.gap;
   }
   return totalMs > 0 ? totalMs : null;
 }

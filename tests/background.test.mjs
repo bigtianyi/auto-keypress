@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createDefaultConfig } from '../auto-keypress/config.js';
-import { getPresetKey } from '../auto-keypress/keymap.js';
+import { getPresetKey, sanitizeKey } from '../auto-keypress/keymap.js';
 
 /**
  * 内存版 chrome API 模拟：覆盖 background.js 用到的全部接口。
@@ -706,4 +706,80 @@ test('Esc 暂停哨兵注入失败时拒绝启动；全框架失败会回退到�
   const idle = await waitForIdle(mock);
   assert.equal(idle.lastResult.reason, 'completed');
   assert.equal(mock.log.attachCalls.length, 1);
+});
+
+test('F5 刷新快捷键：使用 Page.reload 真实重载页面，不派发键盘事件，忽略按住时长，完成后清理', async () => {
+  const mock = await setup();
+  const f5 = sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116 });
+  const config = stepsConfig([{ key: f5, holdMs: 500, gapMs: 30 }], 2);
+
+  const started = await send(mock, { type: 'START', tabId: 1, config });
+  assert.equal(started.ok, true);
+  assert.equal(started.state.keyLabel, 'F5');
+  const startedAt = performance.now();
+  const finalState = await waitForIdle(mock, 'F5 reload session');
+  const elapsed = performance.now() - startedAt;
+
+  assert.equal(finalState.lastResult.reason, 'completed');
+  assert.equal(finalState.lastResult.count, 2);
+  assert.equal(finalState.lastResult.cycles, 2);
+  assert.equal(finalState.lastResult.error, null);
+  assert.ok(elapsed < 400, `刷新步骤不应等待 holdMs=500，实际耗时 ${Math.round(elapsed)}ms`);
+
+  assert.deepEqual(mock.log.commands.map((c) => c.method), ['Page.reload', 'Page.reload']);
+  assert.deepEqual(mock.log.commands.map((c) => c.params), [{ ignoreCache: false }, { ignoreCache: false }]);
+  for (const command of mock.log.commands) assert.equal(command.tabId, 1);
+  assert.equal(mock.log.commands.some((c) => c.method === 'Input.dispatchKeyEvent'), false);
+  assert.deepEqual(mock.log.detach, [1]);
+  assert.equal(mock.log.badge.at(-1), '');
+});
+
+test('Ctrl+F5 使用忽略缓存重载；X → Ctrl+F5 混合序列按序执行', async () => {
+  const mock = await setup();
+  const x = getPresetKey('KeyX');
+  const hardReload = sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116, modifiers: { ctrl: true } });
+  const config = stepsConfig(
+    [
+      { key: x, holdMs: 10, gapMs: 20 },
+      { key: hardReload, holdMs: 500, gapMs: 20 },
+    ],
+    1
+  );
+
+  const started = await send(mock, { type: 'START', tabId: 1, config });
+  assert.equal(started.ok, true);
+  assert.equal(started.state.keyLabel, 'X → Ctrl + F5');
+  const finalState = await waitForIdle(mock, 'mixed reload session');
+
+  assert.equal(finalState.lastResult.reason, 'completed');
+  assert.equal(finalState.lastResult.count, 2);
+  assert.equal(finalState.lastResult.cycles, 1);
+
+  const commands = mock.log.commands;
+  assert.deepEqual(
+    commands.map((c) => c.method),
+    ['Input.dispatchKeyEvent', 'Input.dispatchKeyEvent', 'Page.reload']
+  );
+  assert.deepEqual(commands.map((c) => c.params.type), ['keyDown', 'keyUp', undefined]);
+  assert.equal(commands[2].params.ignoreCache, true);
+});
+
+test('F5 刷新循环运行中停止：不再继续重载页面，并断开调试器', async () => {
+  const mock = await setup();
+  const f5 = sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116 });
+  const config = stepsConfig([{ key: f5, holdMs: 10, gapMs: 250 }], 0);
+
+  const started = await send(mock, { type: 'START', tabId: 1, config });
+  assert.equal(started.ok, true);
+  await waitFor(() => mock.log.commands.length >= 1, { label: 'first reload dispatched' });
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.state.active, false);
+  assert.equal(stopped.state.lastResult.reason, 'user');
+  assert.equal(stopped.state.lastResult.count, 1);
+  assert.deepEqual(mock.log.detach, [1]);
+
+  await sleep(350);
+  assert.equal(mock.log.commands.length, 1, '停止后不应再执行 Page.reload');
 });

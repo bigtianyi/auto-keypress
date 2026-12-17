@@ -460,6 +460,50 @@ button {
   font-weight: 700;
 }
 
+/* 刷新快捷键步骤（F5 / Ctrl+R）：按键区右侧标记“刷新”，按住输入框替换为动作说明 */
+.step-tag {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+}
+
+.step-key .keycaps + .step-tag {
+  margin-left: auto;
+}
+
+.step-field.step-action {
+  cursor: default;
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.step-field.step-action:hover,
+.step-field.step-action:focus-within {
+  box-shadow: none;
+  border-color: var(--primary-border);
+}
+
+.step-field .f-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--primary-strong);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .edit-hint {
   display: inline-flex;
   align-items: center;

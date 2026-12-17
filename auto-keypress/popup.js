@@ -8,6 +8,7 @@ import {
   getPresetKey,
   keyFromKeyboardEvent,
   isModifierOnlyKey,
+  getReloadShortcut,
 } from './keymap.js';
 import {
   LIMITS,
@@ -653,8 +654,9 @@ function renderSteps() {
   const fragment = document.createDocumentFragment();
 
   config.steps.forEach((step, index) => {
+    const reload = getReloadShortcut(step.key);
     const row = document.createElement('div');
-    row.className = 'step';
+    row.className = reload ? 'step step-reload' : 'step';
     row.dataset.index = String(index);
     row.setAttribute('role', 'listitem');
 
@@ -683,9 +685,24 @@ function renderSteps() {
       keyBtn.append(hint);
     } else {
       keyBtn.dataset.recording = 'false';
-      keyBtn.title = `点击重新录制（当前：${step.key.label}）`;
-      keyBtn.setAttribute('aria-label', `第 ${index + 1} 个按键 ${step.key.label}，点击重新录制`);
+      const reloadText = reload ? (reload.ignoreCache ? '强制刷新页面' : '刷新页面') : '';
+      if (reload) keyBtn.dataset.reload = reload.ignoreCache ? 'hard' : 'normal';
+      keyBtn.title = reload
+        ? `点击重新录制（当前：${step.key.label}，${reloadText}）`
+        : `点击重新录制（当前：${step.key.label}）`;
+      keyBtn.setAttribute(
+        'aria-label',
+        reload
+          ? `第 ${index + 1} 个按键 ${step.key.label}（${reloadText}），点击重新录制`
+          : `第 ${index + 1} 个按键 ${step.key.label}，点击重新录制`
+      );
       keyBtn.append(buildKeycaps(step.key.label));
+      if (reload) {
+        const tag = document.createElement('span');
+        tag.className = 'step-tag';
+        tag.textContent = reload.ignoreCache ? '强制刷新' : '刷新';
+        keyBtn.append(tag);
+      }
     }
 
     const removeBtn = document.createElement('button');
@@ -701,10 +718,28 @@ function renderSteps() {
 
     const timing = document.createElement('div');
     timing.className = 'step-timing';
-    timing.append(
-      buildStepField('hold', index, '按住', step.holdMs, LIMITS.holdMs, 10),
-      buildStepField('gap', index, '间隔', step.gapMs, LIMITS.gapMs, 10)
-    );
+    if (reload) {
+      // 刷新快捷键不执行“按住 / 抬起”，用静态动作说明替代按住输入框，保留间隔时间可调。
+      const action = document.createElement('div');
+      action.className = 'step-field step-action';
+      action.dataset.field = 'hold';
+      action.title = reload.ignoreCache
+        ? '忽略缓存重新加载当前页面（无需按住时长）'
+        : '重新加载当前页面（无需按住时长）';
+      const actionLabel = document.createElement('span');
+      actionLabel.className = 'f-label';
+      actionLabel.textContent = '动作';
+      const actionValue = document.createElement('span');
+      actionValue.className = 'f-value';
+      actionValue.textContent = reload.ignoreCache ? '强制刷新' : '刷新页面';
+      action.append(actionLabel, actionValue);
+      timing.append(action, buildStepField('gap', index, '间隔', step.gapMs, LIMITS.gapMs, 10));
+    } else {
+      timing.append(
+        buildStepField('hold', index, '按住', step.holdMs, LIMITS.holdMs, 10),
+        buildStepField('gap', index, '间隔', step.gapMs, LIMITS.gapMs, 10)
+      );
+    }
 
     row.append(head, timing);
     fragment.append(row);

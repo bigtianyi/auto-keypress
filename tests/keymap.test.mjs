@@ -11,6 +11,7 @@ import {
   keysEqual,
   isModifierOnlyKey,
   toModifierMask,
+  getReloadShortcut,
 } from '../auto-keypress/keymap.js';
 
 const mods = (overrides = {}) => ({
@@ -190,6 +191,26 @@ test('keysEqual 比较派发语义而忽略 label', () => {
   assert.equal(keysEqual(a, b), true);
   assert.equal(keysEqual(a, getPresetKey('Enter')), false);
   assert.equal(keysEqual(a, null), false);
+});
+
+test('刷新快捷键识别：F5 / Shift+F5 / Ctrl+F5 / Ctrl+R / Ctrl+Shift+R / Meta+R', () => {
+  const f5 = (modifiers = {}) => sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116, modifiers });
+  const r = (modifiers = {}) => sanitizeKey({ code: 'KeyR', key: 'r', keyCode: 82, modifiers });
+
+  assert.deepEqual(getReloadShortcut(f5()), { type: 'reload', ignoreCache: false });
+  assert.deepEqual(getReloadShortcut(f5({ shift: true })), { type: 'reload', ignoreCache: true });
+  assert.deepEqual(getReloadShortcut(f5({ ctrl: true })), { type: 'reload', ignoreCache: true });
+  assert.deepEqual(getReloadShortcut(r({ ctrl: true })), { type: 'reload', ignoreCache: false });
+  assert.deepEqual(getReloadShortcut(r({ ctrl: true, shift: true })), { type: 'reload', ignoreCache: true });
+  assert.deepEqual(getReloadShortcut(r({ meta: true })), { type: 'reload', ignoreCache: false });
+
+  // 带 Alt 或缺少主修饰键的 R、Meta+F5 都不是刷新快捷键，继续走普通按键派发
+  assert.equal(getReloadShortcut(r()), null);
+  assert.equal(getReloadShortcut(r({ alt: true, ctrl: true })), null);
+  assert.equal(getReloadShortcut(f5({ meta: true })), null);
+  assert.equal(getReloadShortcut(f5({ alt: true })), null);
+  assert.equal(getReloadShortcut(getPresetKey('Space')), null);
+  assert.equal(getReloadShortcut(null), null);
 });
 
 test('getPresetKey 返回独立副本，修改不会污染内置预设', () => {

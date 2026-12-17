@@ -15,7 +15,7 @@ import {
   estimateSequenceRate,
   estimateCycleMs,
 } from '../auto-keypress/config.js';
-import { getPresetKey } from '../auto-keypress/keymap.js';
+import { getPresetKey, sanitizeKey } from '../auto-keypress/keymap.js';
 
 const X = () => getPresetKey('KeyX');
 const ONE = () => getPresetKey('Digit1');
@@ -70,6 +70,30 @@ test('序列速率：按“按键个数 × 1000 / 一轮总耗时”估算', () 
   assert.equal(formatSequenceRate([step(X(), NaN, 100)]), '—');
   assert.equal(formatSequenceRate([step(X(), 50, -1)]), '—');
   assert.equal(estimateCycleMs([]), null);
+});
+
+test('刷新快捷键步骤不计算按住时长：F5(hold 500/gap 2000) 约 0.50 次/秒，混合序列按实际耗时', () => {
+  const F5 = () => sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116 });
+  const single = [step(F5(), 500, 2000)];
+  assert.equal(estimateCycleMs(single), 2000, '刷新步骤一轮耗时只算间隔');
+  assert.equal(estimateSequenceRate(single), 0.5);
+  assert.equal(formatSequenceRate(single), '约 0.50 次/秒');
+
+  const mixed = [step(X(), 50, 200), step(F5(), 999, 800)];
+  assert.equal(estimateCycleMs(mixed), 1050);
+  assert.ok(Math.abs(estimateSequenceRate(mixed) - 2000 / 1050) < 1e-9);
+  assert.equal(formatSequenceRate(mixed), '约 1.9 次/秒');
+
+  // 普通按键仍然要求按住时长为正数
+  assert.equal(formatSequenceRate([step(X(), 0, 200)]), '—');
+});
+
+test('校验：刷新快捷键 F5 按键本身合法，按住时长仍保留合法校验', () => {
+  const F5 = () => sanitizeKey({ code: 'F5', key: 'F5', keyCode: 116 });
+  const result = validateConfig({ steps: [{ key: F5(), holdMs: 10, gapMs: 2000 }], repeatCount: 0 });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.steps[0].key.label, 'F5');
+  assert.equal(result.config.steps[0].gapMs, 2000);
 });
 
 test('validateConfig 接受 X → 1 序列并把数字字符串转成整数', () => {
