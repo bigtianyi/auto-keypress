@@ -9,6 +9,10 @@ import {
   keyFromKeyboardEvent,
   isModifierOnlyKey,
   getReloadShortcut,
+  sanitizeToggleKey,
+  getDefaultToggleKey,
+  keysEqual,
+  keyMatchesEvent,
 } from './keymap.js';
 import {
   LIMITS,
@@ -19,6 +23,7 @@ import {
   formatSequenceRate,
   sequenceLabel,
   firstValidationError,
+  findToggleConflict,
 } from './config.js';
 import {
   PRESET_LIMITS,
@@ -76,6 +81,12 @@ const els = {
   presetConfirmText: byId('presetConfirmText'),
   presetConfirmBtn: byId('presetConfirmBtn'),
   presetCancelDeleteBtn: byId('presetCancelDeleteBtn'),
+  footer: byId('footer'),
+  toggleKeyBtn: byId('toggleKeyBtn'),
+  toggleKeyContent: byId('toggleKeyContent'),
+  toggleResetBtn: byId('toggleResetBtn'),
+  footerDot: byId('footerDot'),
+  footerNote: byId('footerNote'),
 };
 
 const BANNER_ICONS = Object.freeze({
@@ -85,6 +96,8 @@ const BANNER_ICONS = Object.freeze({
 });
 
 const REMOVE_ICON = '<svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true"><path d="M3.4 3.4l7.2 7.2M10.6 3.4l-7.2 7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+
+const EDIT_ICON = '<svg class="toggle-edit" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M8.35 1.9l1.75 1.75L4.3 9.45l-2.3.55.55-2.3 5.8-5.8Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>';
 
 function emptyRuntimeState() {
   return {
@@ -110,7 +123,7 @@ function emptyRuntimeState() {
 /* ------------------------------- 状态 ------------------------------- */
 
 let config = createDefaultConfig();
-let recording = null; // null | { type: 'add' } | { type: 'edit', index }
+let recording = null; // null | { type: 'add' } | { type: 'edit', index } | { type: 'toggle' }
 let repeatMode = 'infinite';
 let lastFixedCount = 10;
 let runtime = emptyRuntimeState();
@@ -170,6 +183,7 @@ function saveConfig() {
         gapMs: step.gapMs,
       })),
       repeatCount: config.repeatCount,
+      toggleKey: config.toggleKey,
     };
     chrome.storage.local.set({ config: payload }, () => {
       void chrome.runtime.lastError;
@@ -368,6 +382,7 @@ function openPresetSaveForm() {
   if (recording) {
     recording = null;
     renderSteps();
+    renderToggleKey();
   }
   hideBanner();
   clearInvalidFields();
@@ -467,9 +482,20 @@ function applySavedPreset(id) {
     return;
   }
 
+  // 预设只保存按键序列与循环次数；套用时保留当前暂停 / 继续键，并检查是否与预设中的按键冲突。
+  const validation = validateConfig({ ...nextConfig, toggleKey: config.toggleKey });
+  if (!validation.ok) {
+    showBanner(
+      'error',
+      `预设「${preset.name}」无法套用：${firstValidationError(validation.errors) || '配置无效'}`
+    );
+    return;
+  }
+
   blurActiveElement();
+  const hadRecording = Boolean(recording);
   recording = null;
-  config = nextConfig;
+  config = validation.config;
   if (config.repeatCount > 0) {
     repeatMode = 'fixed';
     lastFixedCount = config.repeatCount;
@@ -479,6 +505,7 @@ function applySavedPreset(id) {
 
   clearInvalidFields();
   renderSteps();
+  if (hadRecording) renderToggleKey();
   renderRepeat();
   saveConfig();
   renderPresetBar();
@@ -493,6 +520,7 @@ function askDeletePreset(id) {
   if (recording) {
     recording = null;
     renderSteps();
+    renderToggleKey();
   }
   blurActiveElement();
   hideBanner();
@@ -568,6 +596,54 @@ function buildPresets() {
     fragment.append(button);
   }
   els.presets.replaceChildren(fragment);
+}
+
+function isUiLocked() {
+  return Boolean(runtime.active || runtime.starting || busyMode !== null || initializing);
+}
+
+/** 底部暂停 / 继续键：展示当前键帽、录制态与“恢复默认”，并随锁定状态禁用。 */
+function renderToggleKey() {
+  const key = config.toggleKey || getDefaultToggleKey();
+  const recordingToggle = Boolean(recording && recording.type === 'toggle');
+  const isDefault = keysEqual(key, getDefaultToggleKey());
+  const locked = isUiLocked();
+
+  els.toggleKeyBtn.dataset.recording = String(recordingToggle);
+  els.toggleKeyBtn.classList.remove('invalid');
+  els.toggleKeyBtn.removeAttribute('aria-invalid');
+  els.toggleKeyBtn.disabled = locked;
+  els.toggleResetBtn.disabled = locked;
+  els.toggleResetBtn.hidden = recordingToggle || isDefault;
+
+  els.toggleKeyContent.replaceChildren();
+  if (recordingToggle) {
+    const hint = document.createElement('span');
+    hint.className = 'edit-hint';
+    const dot = document.createElement('span');
+    dot.className = 'rec-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    hint.append(dot, document.createTextNode('请按下新按键…'));
+    els.toggleKeyContent.append(hint);
+    els.toggleKeyBtn.title = '请按下新的暂停 / 继续键（Esc 取消）';
+    els.toggleKeyBtn.setAttribute('aria-label', '正在录制暂停 / 继续键，按 Esc 取消');
+  } else {
+    els.toggleKeyContent.append(buildKeycaps(key.label));
+    const holder = document.createElement('span');
+    holder.innerHTML = EDIT_ICON;
+    if (holder.firstElementChild) els.toggleKeyContent.append(holder.firstElementChild);
+    els.toggleKeyBtn.title = `点击修改暂停 / 继续键（当前：${key.label}）`;
+    els.toggleKeyBtn.setAttribute('aria-label', `暂停 / 继续键 ${key.label}，点击修改`);
+  }
+
+  if (recordingToggle) {
+    els.footerNote.textContent = 'Esc 取消';
+    els.footer.classList.remove('footer-compact');
+  } else {
+    els.footerNote.textContent = '关闭弹窗后仍继续运行';
+    // 组合键或较长的键名会占满底部宽度，此时收起右侧说明避免溢出。
+    els.footer.classList.toggle('footer-compact', Array.from(key.label).length > 4);
+  }
 }
 
 function buildKeycaps(label) {
@@ -808,12 +884,15 @@ function clearInvalidFields() {
   els.stepList.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
   els.countWrap.classList.remove('invalid');
   els.repeatInput.removeAttribute('aria-invalid');
+  els.toggleKeyBtn.classList.remove('invalid');
+  els.toggleKeyBtn.removeAttribute('aria-invalid');
 }
 
 function cancelRecording() {
   if (!recording) return;
   recording = null;
   renderSteps();
+  renderToggleKey();
 }
 
 function removeStep(index) {
@@ -833,6 +912,16 @@ function removeStep(index) {
 function applyRecordedKey(key) {
   const rec = recording;
   if (!rec) return;
+
+  // 目标按键不能与当前暂停 / 继续键相同，否则模拟按键会反过来触发暂停。
+  if (keysEqual(key, config.toggleKey)) {
+    showBanner(
+      'error',
+      `「${key.label}」已是暂停 / 继续键，请换一个按键，或先点击底部暂停 / 继续键修改。`
+    );
+    return;
+  }
+
   recording = null;
 
   if (rec.type === 'edit') {
@@ -849,18 +938,74 @@ function applyRecordedKey(key) {
   hideBanner();
   clearInvalidFields();
   renderSteps();
+  renderToggleKey();
   saveConfig();
+}
+
+/** 应用录制到的暂停 / 继续键；若与序列中的某个按键冲突则拒绝并提示。 */
+function applyRecordedToggleKey(nextKey) {
+  const toggleKey = sanitizeToggleKey(nextKey);
+  if (!toggleKey) {
+    renderToggleKey();
+    showBanner('error', '这个按键不能作为暂停 / 继续键，请换一个。');
+    return;
+  }
+
+  recording = null;
+  const conflictIndex = findToggleConflict(config.steps, toggleKey);
+  if (conflictIndex >= 0) {
+    renderSteps();
+    renderToggleKey();
+    showBanner(
+      'error',
+      `无法将「${toggleKey.label}」设为暂停 / 继续键：它已是第 ${conflictIndex + 1} 个按键，请先修改或删除该按键。`
+    );
+    return;
+  }
+
+  config.toggleKey = toggleKey;
+  hideBanner();
+  clearInvalidFields();
+  renderSteps();
+  renderToggleKey();
+  renderAction();
+  saveConfig();
+  showBanner('success', `暂停 / 继续键已设为「${toggleKey.label}」`, { autoHide: 3000 });
+}
+
+function onToggleKeyClick() {
+  if (isUiLocked()) return;
+  resetPresetBarMode();
+  if (recording && recording.type === 'toggle') {
+    cancelRecording();
+    return;
+  }
+  blurActiveElement();
+  hideBanner();
+  clearInvalidFields();
+  recording = { type: 'toggle' };
+  renderSteps();
+  renderToggleKey();
+}
+
+function resetToggleKey() {
+  if (isUiLocked()) return;
+  const def = getDefaultToggleKey();
+  if (keysEqual(config.toggleKey, def)) return;
+  if (recording) recording = null;
+  applyRecordedToggleKey(def);
 }
 
 /* ----------------------------- 渲染逻辑 ----------------------------- */
 
 function applyLock() {
-  const locked = Boolean(runtime.active || runtime.starting || busyMode !== null || initializing);
+  const locked = isUiLocked();
   els.controls.disabled = locked;
   if (locked && recording) {
     recording = null;
     renderSteps();
   }
+  renderToggleKey();
   if (locked && presetBarMode !== 'list') {
     resetPresetBarMode();
   }
@@ -925,7 +1070,10 @@ function renderAction() {
     els.altBtn.hidden = false;
     els.altBtn.dataset.mode = altMode;
     els.altLabel.textContent = altLabel;
-    els.altBtn.setAttribute('aria-label', altMode === 'pause' ? '暂停循环（等同于按 Esc）' : '停止循环');
+    els.altBtn.setAttribute(
+      'aria-label',
+      altMode === 'pause' ? `暂停循环（等同于按 ${config.toggleKey.label}）` : '停止循环'
+    );
   } else {
     els.altBtn.hidden = true;
   }
@@ -1116,6 +1264,7 @@ function onStepListClick(event) {
     clearInvalidFields();
     recording = { type: 'edit', index };
     renderSteps();
+    renderToggleKey();
   }
 }
 
@@ -1135,6 +1284,7 @@ function onAddStepClick() {
   clearInvalidFields();
   recording = { type: 'add' };
   renderSteps();
+  renderToggleKey();
 }
 
 function onPresetClick(event) {
@@ -1143,6 +1293,10 @@ function onPresetClick(event) {
 
   const key = getPresetKey(button.dataset.preset);
   if (!key) return;
+  if (keysEqual(key, config.toggleKey)) {
+    showBanner('error', `「${key.label}」已是暂停 / 继续键，请先更换暂停 / 继续键再添加。`);
+    return;
+  }
   resetPresetBarMode();
   if (config.steps.length >= LIMITS.stepCount.max) {
     showBanner('error', `最多支持 ${LIMITS.stepCount.max} 个按键，请先删除一个再添加。`);
@@ -1160,6 +1314,7 @@ function onPresetClick(event) {
   hideBanner();
   clearInvalidFields();
   renderSteps();
+  renderToggleKey();
   saveConfig();
 }
 
@@ -1177,13 +1332,22 @@ function onWindowKeyDown(event) {
     }
 
     if (isModifierOnlyKey(event.key)) {
-      els.seqHint.textContent = '继续按下主键（可搭配 Ctrl / Shift / Alt）';
+      const hintText = '继续按下主键（可搭配 Ctrl / Shift / Alt）';
+      if (recording.type === 'toggle') els.footerNote.textContent = hintText;
+      else els.seqHint.textContent = hintText;
       return;
     }
 
     const key = keyFromKeyboardEvent(event);
     if (!key) {
-      els.seqHint.textContent = '这个按键暂不支持，请换一个';
+      const errorText = '这个按键暂不支持，请换一个';
+      if (recording.type === 'toggle') els.footerNote.textContent = errorText;
+      else els.seqHint.textContent = errorText;
+      return;
+    }
+
+    if (recording.type === 'toggle') {
+      applyRecordedToggleKey(key);
       return;
     }
 
@@ -1199,15 +1363,17 @@ function onWindowKeyDown(event) {
     return;
   }
 
-  // 运行中（或已暂停）在弹窗内按 Esc：与页面内 Esc 一致，切换暂停 / 继续，弹窗保持打开。
-  if (event.key === 'Escape' && runtime.active) {
+  const isToggleEvent = keyMatchesEvent(config.toggleKey, event);
+
+  // 运行中（或已暂停）在弹窗内按当前暂停 / 继续键：与页面内一致，切换暂停 / 继续，弹窗保持打开。
+  if (isToggleEvent && runtime.active) {
     event.preventDefault();
     togglePauseFromPopup();
     return;
   }
 
-  // 启动阶段在弹窗内按 Esc：取消启动并关闭弹窗。
-  if (event.key === 'Escape' && (runtime.starting || busyMode === 'starting')) {
+  // 启动阶段在弹窗内按暂停 / 继续键或 Esc：取消启动并关闭弹窗。
+  if ((isToggleEvent || event.key === 'Escape') && (runtime.starting || busyMode === 'starting')) {
     event.preventDefault();
     try {
       chrome.runtime.sendMessage({ type: 'STOP' }, () => {
@@ -1331,6 +1497,7 @@ function buildCandidateConfig() {
       gapMs: timing[index].gapMs,
     })),
     repeatCount: repeatMode === 'fixed' ? parseInputNumber(els.repeatInput.value) : 0,
+    toggleKey: config.toggleKey,
   };
 }
 
@@ -1363,6 +1530,11 @@ function showValidationErrors(errors) {
       }
     }
   });
+
+  if (errors.toggleKey || stepErrors.some((err) => err && err.key && /暂停 \/ 继续键/.test(err.key))) {
+    els.toggleKeyBtn.classList.add('invalid');
+    els.toggleKeyBtn.setAttribute('aria-invalid', 'true');
+  }
 
   if (errors.repeatCount) {
     els.countWrap.classList.add('invalid');
@@ -1531,6 +1703,8 @@ function bindEvents() {
 
   els.actionBtn.addEventListener('click', onActionClick);
   els.altBtn.addEventListener('click', onAltClick);
+  els.toggleKeyBtn.addEventListener('click', onToggleKeyClick);
+  els.toggleResetBtn.addEventListener('click', resetToggleKey);
   els.bannerClose.addEventListener('click', hideBanner);
 
   window.addEventListener('keydown', onWindowKeyDown, true);

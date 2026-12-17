@@ -18,6 +18,7 @@ import {
   describePreset,
 } from '../auto-keypress/presets.js';
 import { getPresetKey } from '../auto-keypress/keymap.js';
+import { validateConfig } from '../auto-keypress/config.js';
 
 const A = () => getPresetKey('KeyA');
 const X = () => getPresetKey('KeyX');
@@ -406,6 +407,32 @@ test('describePreset：显示循环方式与估算频率', () => {
 
   assert.equal(describePreset(null), '');
   assert.equal(describePreset('x'), '');
+});
+
+test('预设只保存按键序列与循环次数，不保存全局暂停 / 继续键；套用时的冲突由配置校验拦截', () => {
+  const F8 = { code: 'F8', key: 'F8', keyCode: 119, modifiers: { alt: false, ctrl: false, meta: false, shift: false } };
+  const saved = savePreset([], 'F8 连按', {
+    steps: [step(A(), 30, 60), step(F8, 40, 70)],
+    repeatCount: 0,
+    toggleKey: { code: 'Escape', key: 'Escape', keyCode: 27, modifiers: { alt: false, ctrl: false, meta: false, shift: false } },
+  }, { now: 1, idFactory: () => 'p_f8' });
+  assert.equal(saved.ok, true);
+  assert.deepEqual(Object.keys(saved.preset).sort(), ['createdAt', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
+  assert.equal('toggleKey' in saved.preset, false);
+  assert.equal('toggleKey' in saved.preset.steps[1], false);
+
+  const normalized = normalizePresetConfig({
+    steps: [step(A(), 30, 60), step(F8, 40, 70)],
+    repeatCount: 0,
+    toggleKey: { code: 'Escape', key: 'Escape', keyCode: 27 },
+  });
+  assert.deepEqual(Object.keys(normalized).sort(), ['repeatCount', 'steps']);
+
+  const applied = presetConfig(saved.preset);
+  assert.equal('toggleKey' in applied, false);
+  assert.equal(applied.steps[1].key.label, 'F8');
+  assert.equal(validateConfig({ ...applied, toggleKey: F8 }).ok, false, '当前暂停键为 F8 时套用包含 F8 的预设应被拒绝');
+  assert.equal(validateConfig({ ...applied, toggleKey: { code: 'Escape', key: 'Escape', keyCode: 27 } }).ok, true);
 });
 
 test('完整流程：保存 A → B 循环为预设 → 改动当前配置 → 套用预设恢复 → 删除预设', () => {

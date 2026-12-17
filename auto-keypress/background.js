@@ -8,8 +8,9 @@
  * 按键序列语义：按 steps 顺序依次执行“按下 → 保持 holdMs → 抬起 → 等待 gapMs”，
  * 一轮结束后回到第 1 个按键；repeatCount > 0 时完成指定轮数后自动停止。
  *
- * Esc 语义：运行中按 Esc 暂停（补发 keyUp，不会卡键）；暂停中再按 Esc 继续。
- * 弹窗中的“停止”按钮（或 STOP 消息）才会真正结束并断开调试器。
+ * 暂停 / 继续键语义：运行中按暂停 / 继续键暂停（补发 keyUp，不会卡键）；暂停中再按继续。
+ * 该键默认 Esc，可在弹窗底部自定义（如 F8、Ctrl+Shift+K），由 content.js 按存储中的
+ * config.toggleKey 监听并发送 TOGGLE_PAUSE。弹窗中的“停止”按钮（或 STOP 消息）才会真正结束并断开调试器。
  *
  * 依赖最低 Chrome 118：活跃的调试器会话会保持 Service Worker 存活。
  */
@@ -92,6 +93,7 @@ function snapshot() {
     holdMs: step ? step.holdMs : null,
     gapMs: step ? step.gapMs : null,
     repeatCount: s ? s.config.repeatCount : null,
+    toggleKeyLabel: s && s.config.toggleKey ? s.config.toggleKey.label : null,
     count: s ? s.count : 0,
     cycles: s ? s.cycles : 0,
     startedAt: s ? s.startedAt : null,
@@ -101,7 +103,7 @@ function snapshot() {
 }
 
 /**
- * 确保目标标签页（含子框架）中已注入 Esc 暂停/继续哨兵。
+ * 确保目标标签页（含子框架）中已注入暂停 / 继续键哨兵。
  * 通常 manifest 声明的 content_scripts 已注入；补注入用于扩展安装前就已打开的页面。
  * 若全框架注入失败（个别沙箱框架等），退回仅顶层框架。
  */
@@ -141,8 +143,10 @@ function recordFailure(config, message) {
 
 /**
  * @param {false | 'running' | 'paused'} state
+ * @param {string} [toggleLabel] 当前暂停 / 继续键的展示名（如 Esc、F8）。
  */
-async function updateBadge(state) {
+async function updateBadge(state, toggleLabel = 'Esc') {
+  const keyLabel = toggleLabel || 'Esc';
   try {
     if (state === 'paused') {
       if (chrome.action.setBadgeBackgroundColor) {
@@ -152,7 +156,7 @@ async function updateBadge(state) {
         await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
       }
       await chrome.action.setBadgeText({ text: 'II' });
-      await chrome.action.setTitle({ title: '按键连发器 · 已暂停（按 Esc 继续）' });
+      await chrome.action.setTitle({ title: `按键连发器 · 已暂停（按 ${keyLabel} 继续）` });
     } else if (state === 'running') {
       if (chrome.action.setBadgeBackgroundColor) {
         await chrome.action.setBadgeBackgroundColor({ color: '#16A34A' });
@@ -161,7 +165,7 @@ async function updateBadge(state) {
         await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
       }
       await chrome.action.setBadgeText({ text: 'ON' });
-      await chrome.action.setTitle({ title: '按键连发器 · 运行中（按 Esc 暂停）' });
+      await chrome.action.setTitle({ title: `按键连发器 · 运行中（按 ${keyLabel} 暂停）` });
     } else {
       await chrome.action.setBadgeText({ text: '' });
       await chrome.action.setTitle({ title: '按键连发器' });
@@ -376,7 +380,7 @@ async function startSession(rawTabId, rawConfig) {
     const guardReady = await ensureEscGuard(tabId);
     if (startCtx.canceled) return { ok: false, error: '已取消启动。' };
     if (!guardReady) {
-      throw userError('无法在此页面启用 Esc 暂停监听：chrome:// 页面、扩展商店等受保护页面不支持使用，请切换到普通网页后重试。');
+      throw userError('无法在此页面启用暂停 / 继续键监听：chrome:// 页面、扩展商店等受保护页面不支持使用，请切换到普通网页后重试。');
     }
 
     await chrome.debugger.attach({ tabId }, DEBUGGER_VERSION);
@@ -416,7 +420,7 @@ async function startSession(rawTabId, rawConfig) {
 
     session = s;
     activeStart = null;
-    updateBadge('running');
+    updateBadge('running', config.toggleKey.label);
     s.done = runSession(s);
     return { ok: true, state: snapshot() };
   } catch (err) {
@@ -442,7 +446,7 @@ function pauseSession() {
   s.paused = true;
   s.pausedAt = Date.now();
   if (s.wake) s.wake();
-  updateBadge('paused');
+  updateBadge('paused', s.config.toggleKey.label);
   return { ok: true, state: snapshot() };
 }
 
@@ -456,7 +460,7 @@ function resumeSession() {
     s.pausedAt = null;
   }
   if (s.wake) s.wake();
-  updateBadge('running');
+  updateBadge('running', s.config.toggleKey.label);
   return { ok: true, state: snapshot() };
 }
 
@@ -527,8 +531,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false;
   }
 
-  // Esc：运行中暂停、暂停中继续；启动阶段则取消启动。
-  if (type === 'ESC_TOGGLE' || type === 'TOGGLE_PAUSE') {
+  // 暂停 / 继续键（content.js 发送 TOGGLE_PAUSE；兼容旧消息名 ESC_TOGGLE）：
+  // 运行中暂停、暂停中继续；启动阶段则取消启动。
+  if (type === 'TOGGLE_PAUSE' || type === 'ESC_TOGGLE') {
     if (!session && activeStart) {
       activeStart.canceled = true;
       sendResponse({ ok: true, canceled: true, state: snapshot() });

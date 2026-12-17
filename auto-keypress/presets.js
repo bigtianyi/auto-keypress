@@ -53,11 +53,18 @@ function nameKey(name) {
   return cleanPresetName(name).toLowerCase();
 }
 
-/** 把任意输入严格校验并克隆为一份全新的配置对象；无效时返回 null。 */
+/**
+ * 把任意输入严格校验并克隆为一份全新的配置对象；无效时返回 null。
+ * 预设只保存“按键序列 + 循环次数”，不包含全局的暂停 / 继续键。
+ */
 export function normalizePresetConfig(config) {
   if (!config || typeof config !== 'object') return null;
   const validation = validateConfig(config);
-  return validation.ok ? validation.config : null;
+  if (!validation.ok) return null;
+  return {
+    steps: validation.config.steps,
+    repeatCount: validation.config.repeatCount,
+  };
 }
 
 /**

@@ -175,6 +175,7 @@ test('有限次数单键循环：Space 3 轮，按下/抬起成对且节奏正�
   assert.equal(started.state.active, true);
   assert.equal(started.state.keyLabel, 'Space');
   assert.equal(started.state.stepCount, 1);
+  assert.equal(started.state.toggleKeyLabel, 'Esc', '未指定时默认暂停 / 继续键为 Esc');
 
   const finalState = await waitForIdle(mock, 'completed session');
   assert.equal(finalState.lastResult.reason, 'completed');
@@ -317,6 +318,74 @@ test('结束后可以再次启动，不会残留上一次会话（含旧版单�
   assert.equal(mock.log.commands.length, 4);
   assert.equal(mock.log.commands[2].params.type, 'keyDown');
   assert.equal(mock.log.commands[2].params.text, '\r');
+});
+
+test('自定义暂停 / 继续键 F8：状态带 toggleKeyLabel，徽标标题提示 F8，TOGGLE_PAUSE 正常暂停 / 继续', async () => {
+  const mock = await setup();
+  const config = {
+    steps: [{ key: getPresetKey('KeyX'), holdMs: 400, gapMs: 30 }],
+    repeatCount: 1,
+    toggleKey: { code: 'F8', key: 'F8', keyCode: 119, modifiers: { alt: false, ctrl: false, meta: false, shift: false } },
+  };
+
+  const started = await send(mock, { type: 'START', tabId: 1, config });
+  assert.equal(started.ok, true);
+  assert.equal(started.state.toggleKeyLabel, 'F8');
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 运行中（按 F8 暂停）'), {
+    label: 'running title with F8',
+  });
+
+  await waitFor(async () => {
+    const state = await getState(mock);
+    return state.active && mock.log.commands.length >= 1 ? state : null;
+  }, { label: 'custom toggle first keyDown' });
+
+  const paused = await send(mock, { type: 'TOGGLE_PAUSE' });
+  assert.equal(paused.ok, true);
+  assert.equal(paused.state.paused, true);
+  assert.equal(paused.state.toggleKeyLabel, 'F8');
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 已暂停（按 F8 继续）'), {
+    label: 'paused title with F8',
+  });
+
+  const resumed = await send(mock, { type: 'TOGGLE_PAUSE' });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state.paused, false);
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 运行中（按 F8 暂停）'), {
+    label: 'resumed title with F8',
+  });
+
+  const idle = await waitForIdle(mock, 'completed custom toggle session');
+  assert.equal(idle.lastResult.reason, 'completed');
+  assert.equal(idle.toggleKeyLabel, null, '空闲快照不保留上一会话的键位');
+  assert.equal(mock.log.titles.at(-1), '按键连发器');
+});
+
+test('目标按键与暂停 / 继续键冲突、或暂停 / 继续键无效时拒绝启动', async () => {
+  const mock = await setup();
+  const f8 = { code: 'F8', key: 'F8', keyCode: 119 };
+
+  const conflict = await send(mock, {
+    type: 'START',
+    tabId: 1,
+    config: { steps: [{ key: f8, holdMs: 50, gapMs: 100 }], repeatCount: 0, toggleKey: f8 },
+  });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /第 1 个按键不能与暂停 \/ 继续键（F8）相同/);
+  assert.equal(mock.log.attachCalls.length, 0, '配置冲突时不应连接调试器');
+
+  const badToggle = await send(mock, {
+    type: 'START',
+    tabId: 1,
+    config: {
+      steps: [{ key: getPresetKey('KeyX'), holdMs: 50, gapMs: 100 }],
+      repeatCount: 0,
+      toggleKey: { code: 'ShiftLeft', key: 'Shift', keyCode: 16 },
+    },
+  });
+  assert.equal(badToggle.ok, false);
+  assert.match(badToggle.error, /暂停 \/ 继续键无效/);
+  assert.equal(mock.log.attachCalls.length, 0);
 });
 
 test('保持按下期间按 Esc：暂停而不是停止，立即补发 keyUp 且不计数卡键；再按 Esc 从下一个按键继续', async () => {
@@ -675,14 +744,14 @@ test('目标标签页不存在时返回明确提示', async () => {
   assert.equal(state.lastResult.keyLabel, 'Space');
 });
 
-test('Esc 暂停哨兵注入失败时拒绝启动；全框架失败会回退到顶层框架', async () => {
+test('暂停 / 继续键哨兵注入失败时拒绝启动；全框架失败会回退到顶层框架', async () => {
   const mock = await setup();
   const config = singleSpace(10, 10, 1);
 
   mock.fail.scripting = 'Cannot access contents of the page';
   const failed = await send(mock, { type: 'START', tabId: 1, config });
   assert.equal(failed.ok, false);
-  assert.match(failed.error, /无法在此页面启用 Esc 暂停监听/);
+  assert.match(failed.error, /无法在此页面启用暂停 \/ 继续键监听/);
   assert.equal(mock.log.attachCalls.length, 0, '注入失败时不应连接调试器');
   assert.deepEqual(
     mock.log.scriptingCalls.map((call) => call.allFrames),

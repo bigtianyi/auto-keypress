@@ -158,10 +158,14 @@
       <p class="note">运行时会显示 Chrome 调试提示条，用于向网页发送真实按键</p>
     </main>
 
-    <footer class="footer">
-      <span><kbd>Esc</kbd> 暂停 / 继续</span>
-      <span class="footer-dot">·</span>
-      <span>关闭弹窗后仍继续运行</span>
+    <footer class="footer" id="footer">
+      <span class="footer-label">暂停 / 继续键</span>
+      <button type="button" class="toggle-key" id="toggleKeyBtn" title="点击修改暂停 / 继续键（当前：Esc）" aria-label="暂停 / 继续键 Esc，点击修改">
+        <span class="toggle-key-content" id="toggleKeyContent"></span>
+      </button>
+      <button type="button" class="toggle-reset" id="toggleResetBtn" hidden title="恢复为默认 Esc">恢复默认</button>
+      <span class="footer-dot" id="footerDot">·</span>
+      <span class="footer-note" id="footerNote">关闭弹窗后仍继续运行</span>
     </footer>
   </div>
 

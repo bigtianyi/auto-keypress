@@ -14,8 +14,9 @@ import {
   formatSequenceRate,
   estimateSequenceRate,
   estimateCycleMs,
+  findToggleConflict,
 } from '../auto-keypress/config.js';
-import { getPresetKey, sanitizeKey } from '../auto-keypress/keymap.js';
+import { getPresetKey, sanitizeKey, getDefaultToggleKey, sanitizeToggleKey } from '../auto-keypress/keymap.js';
 
 const X = () => getPresetKey('KeyX');
 const ONE = () => getPresetKey('Digit1');
@@ -266,4 +267,102 @@ test('sequenceLabel 用箭头连接按键展示名', () => {
   );
   assert.equal(sequenceLabel([]), '');
   assert.equal(sequenceLabel(null), '');
+});
+
+const F8 = () => sanitizeToggleKey({ code: 'F8', key: 'F8', keyCode: 119 });
+
+test('默认配置的暂停 / 继续键为 Esc，且校验结果保留 toggleKey', () => {
+  const def = createDefaultConfig();
+  assert.equal(def.toggleKey.label, 'Esc');
+  assert.equal(def.toggleKey.code, 'Escape');
+  assert.notEqual(def.toggleKey, createDefaultConfig().toggleKey, '每次返回新对象');
+
+  const result = validateConfig({ steps: [step(X(), 50, 200)], repeatCount: 0 });
+  assert.equal(result.ok, true);
+  assert.equal(result.config.toggleKey.label, 'Esc', '缺少 toggleKey 时按默认 Esc 处理（兼容旧存档与预设）');
+
+  const custom = validateConfig({ steps: [step(X(), 50, 200)], repeatCount: 0, toggleKey: F8() });
+  assert.equal(custom.ok, true);
+  assert.equal(custom.config.toggleKey.label, 'F8');
+  assert.equal(custom.config.toggleKey.code, 'F8');
+  assert.deepEqual(custom.errors, {});
+});
+
+test('目标按键不能与自定义暂停 / 继续键相同，并指出具体序号', () => {
+  const result = validateConfig({
+    steps: [step(X(), 50, 200), step(F8(), 50, 200), step(ONE(), 50, 200)],
+    repeatCount: 0,
+    toggleKey: F8(),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.config, null);
+  assert.deepEqual(result.errors.steps[0], {});
+  assert.match(result.errors.steps[1].key, /第 2 个按键不能与暂停 \/ 继续键（F8）相同/);
+  assert.deepEqual(result.errors.steps[2], {});
+  assert.match(firstValidationError(result.errors), /第 2 个按键不能与暂停 \/ 继续键（F8）相同/);
+
+  // 把 Esc 设为暂停键时，Esc 仍不能作为目标按键（由 sanitizeKey 拒绝）
+  const escAsTarget = validateConfig({
+    steps: [step({ code: 'Escape', key: 'Escape', keyCode: 27 }, 50, 200)],
+    repeatCount: 0,
+    toggleKey: getDefaultToggleKey(),
+  });
+  assert.equal(escAsTarget.ok, false);
+  assert.match(escAsTarget.errors.steps[0].key, /第 1 个按键不能是 Esc/);
+});
+
+test('无效的暂停 / 继续键会被拒绝并给出提示', () => {
+  for (const badToggle of [
+    { code: 'ShiftLeft', key: 'Shift', keyCode: 16 },
+    { code: 'F8', key: '', keyCode: 119 },
+    { code: '', key: '' },
+    'F8',
+  ]) {
+    const result = validateConfig({
+      steps: [step(X(), 50, 200)],
+      repeatCount: 0,
+      toggleKey: badToggle,
+    });
+    assert.equal(result.ok, false, JSON.stringify(badToggle));
+    assert.match(result.errors.toggleKey, /暂停 \/ 继续键无效/);
+    assert.match(firstValidationError(result.errors), /暂停 \/ 继续键无效/);
+  }
+});
+
+test('findToggleConflict 查找与暂停 / 继续键相同的步骤', () => {
+  const steps = [step(X(), 50, 200), step(F8(), 50, 200)];
+  assert.equal(findToggleConflict(steps, F8()), 1);
+  assert.equal(findToggleConflict(steps, getDefaultToggleKey()), -1);
+  assert.equal(findToggleConflict(steps, null), -1, '未传时按默认 Esc 比较');
+  assert.equal(findToggleConflict(null, F8()), -1);
+
+  const escStep = [{ key: getDefaultToggleKey(), holdMs: 50, gapMs: 200 }];
+  assert.equal(findToggleConflict(escStep, getDefaultToggleKey()), 0);
+});
+
+test('sanitizeConfig 清洗并保留自定义暂停 / 继续键，无效时回退默认 Esc', () => {
+  const legacy = sanitizeConfig({ steps: [step(X(), 50, 200)], repeatCount: 0 });
+  assert.equal(legacy.toggleKey.label, 'Esc');
+
+  const custom = sanitizeConfig({
+    steps: [step(X(), 50, 200)],
+    repeatCount: 0,
+    toggleKey: { code: 'F8', key: 'F8', keyCode: 119, modifiers: { alt: false, ctrl: false, meta: false, shift: false } },
+  });
+  assert.equal(custom.toggleKey.label, 'F8');
+  assert.equal(custom.toggleKey.code, 'F8');
+
+  const invalid = sanitizeConfig({
+    steps: [step(X(), 50, 200)],
+    repeatCount: 0,
+    toggleKey: { code: 'ShiftLeft', key: 'Shift', keyCode: 16 },
+  });
+  assert.equal(invalid.toggleKey.label, 'Esc');
+
+  const emptySteps = sanitizeConfig({ steps: [], toggleKey: F8() });
+  assert.equal(emptySteps.steps.length, 1);
+  assert.equal(emptySteps.toggleKey.label, 'F8', '空序列回退默认步骤时仍保留合法暂停键');
+
+  const fallback = sanitizeConfig(null);
+  assert.equal(fallback.toggleKey.label, 'Esc');
 });

@@ -5,6 +5,9 @@ import {
   PRESET_LIST,
   getPresetKey,
   sanitizeKey,
+  sanitizeToggleKey,
+  getDefaultToggleKey,
+  keyMatchesEvent,
   keyFromKeyboardEvent,
   buildDispatchEvents,
   formatKeyLabel,
@@ -220,4 +223,72 @@ test('getPresetKey 返回独立副本，修改不会污染内置预设', () => {
   const b = getPresetKey('Space');
   assert.equal(b.key, ' ');
   assert.equal(b.modifiers.ctrl, false);
+});
+
+test('暂停 / 继续键：默认 Esc 合法且返回独立副本；纯修饰键与缺字段仍被拒绝', () => {
+  const def = getDefaultToggleKey();
+  assert.ok(def);
+  assert.equal(def.label, 'Esc');
+  assert.equal(def.code, 'Escape');
+  assert.equal(def.key, 'Escape');
+  assert.equal(def.keyCode, 27);
+  assert.deepEqual(def.modifiers, mods());
+
+  const copy = getDefaultToggleKey();
+  copy.modifiers.shift = true;
+  assert.equal(getDefaultToggleKey().modifiers.shift, false, '默认键应返回新对象');
+
+  assert.equal(sanitizeToggleKey({ code: 'Escape', key: 'Escape' }).label, 'Esc');
+  assert.equal(sanitizeToggleKey({ code: 'F8', key: 'F8' }).label, 'F8');
+  const combo = sanitizeToggleKey({
+    code: 'KeyK',
+    key: 'K',
+    keyCode: 75,
+    modifiers: mods({ ctrl: true, shift: true }),
+  });
+  assert.equal(combo.label, 'Ctrl + Shift + K');
+  assert.deepEqual(combo.modifiers, mods({ ctrl: true, shift: true }));
+
+  for (const name of ['Shift', 'Control', 'Alt', 'Meta', 'CapsLock']) {
+    assert.equal(sanitizeToggleKey({ key: name, code: `${name}Left`, keyCode: 16 }), null, name);
+  }
+  assert.equal(sanitizeToggleKey(null), null);
+  assert.equal(sanitizeToggleKey({ code: 'F8', key: '', keyCode: 119 }), null);
+  assert.equal(sanitizeToggleKey({ code: 'UnknownThing', key: 'x', keyCode: 0 }), null);
+});
+
+test('keyMatchesEvent：修饰键需完全一致，主键优先按 code 比较', () => {
+  const esc = getDefaultToggleKey();
+  const ev = (overrides = {}) => ({
+    key: 'Escape',
+    code: 'Escape',
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    metaKey: false,
+    ...overrides,
+  });
+  assert.equal(keyMatchesEvent(esc, ev()), true);
+  assert.equal(keyMatchesEvent(esc, ev({ shiftKey: true })), false);
+  assert.equal(keyMatchesEvent(esc, ev({ ctrlKey: true })), false);
+  assert.equal(keyMatchesEvent(esc, ev({ altKey: true })), false);
+  assert.equal(keyMatchesEvent(esc, ev({ metaKey: true })), false);
+  assert.equal(keyMatchesEvent(esc, ev({ key: 'Enter', code: 'Enter' })), false);
+
+  const f8 = sanitizeToggleKey({ code: 'F8', key: 'F8', keyCode: 119 });
+  assert.equal(keyMatchesEvent(f8, ev({ key: 'F8', code: 'F8' })), true);
+  assert.equal(keyMatchesEvent(f8, ev({ key: 'F8', code: 'F8', altKey: true })), false);
+
+  const combo = sanitizeToggleKey({
+    code: 'KeyK',
+    key: 'K',
+    keyCode: 75,
+    modifiers: mods({ ctrl: true, shift: true }),
+  });
+  assert.equal(keyMatchesEvent(combo, ev({ key: 'K', code: 'KeyK', ctrlKey: true, shiftKey: true })), true);
+  // 键盘布局 / 大小写导致 key 不同，只要 code 与修饰键一致仍然匹配
+  assert.equal(keyMatchesEvent(combo, ev({ key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true })), true);
+  assert.equal(keyMatchesEvent(combo, ev({ key: 'K', code: 'KeyK', ctrlKey: true })), false);
+  assert.equal(keyMatchesEvent(null, ev()), false);
+  assert.equal(keyMatchesEvent(esc, null), false);
 });

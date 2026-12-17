@@ -1,5 +1,5 @@
 /**
- * 真实 Chrome 端到端验证（无头模式 + 已加载扩展）— v1.2 按键序列 + Esc 暂停/继续 + 预设管理。
+ * 真实 Chrome 端到端验证（无头模式 + 已加载扩展）— v1.4 按键序列 + 可自定义暂停/继续键 + 预设管理。
  *
  * 覆盖：
  *  - 弹窗 UI：默认序列、快捷按键添加、录制替换 / 添加、每键独立时间、删除、校验错误、旧版存档迁移
@@ -9,6 +9,9 @@
  *  - 无限循环运行态、截图、徽标
  *  - Esc 暂停 / 继续：合成 Esc 不误停、真实 Esc 暂停时补发 keyUp 不卡键、暂停期间计数冻结
  *  - 弹窗按钮暂停 / 继续 / 停止，弹窗内 Esc 切换暂停 / 继续且不关闭弹窗
+ *  - F5 / Ctrl+R 刷新快捷键：Page.reload 真实重载，刷新循环中可暂停 / 继续
+ *  - 自定义暂停 / 继续键：默认 Esc，底部键帽录制 F8 / Ctrl+Shift+K、冲突拒绝、恢复默认、
+ *    网页与弹窗按自定义键暂停 / 继续、Esc 与合成按键不误触发、storage 实时同步
  *  - 深色模式与未捕获异常检查
  */
 
@@ -220,6 +223,11 @@ function pageHtml() {
             key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true,
           }));
           send({ kind: 'cmd', cmd: 'esc' });
+        } else if (cmd.type === 'key') {
+          window.dispatchEvent(new KeyboardEvent('keydown', {
+            key: cmd.key, code: cmd.code, keyCode: cmd.keyCode, which: cmd.keyCode, bubbles: true, cancelable: true,
+          }));
+          send({ kind: 'cmd', cmd: 'key', key: cmd.key, code: cmd.code });
         } else if (cmd.type === 'focus-box') {
           box.focus();
           send({ kind: 'cmd', cmd: 'focus-box', active: document.activeElement ? document.activeElement.id : null });
@@ -283,9 +291,9 @@ function startServer() {
   });
 }
 
-function enqueueCommand(type, client = CLIENT) {
+function enqueueCommand(type, client = CLIENT, extra = {}) {
   const list = serverState.commands.get(client) || [];
-  list.push({ type });
+  list.push({ type, ...extra });
   serverState.commands.set(client, list);
 }
 
@@ -501,7 +509,7 @@ async function main() {
       pEval(`new Promise((resolve) => chrome.storage.local.remove('presets', () => resolve(true)))`);
 
     /** 直接写入 storage 中的配置并刷新弹窗（用于各测试段的确定性起点）。 */
-    const setConfig = async (steps, repeatCount = 0) => {
+    const setConfig = async (steps, repeatCount = 0, toggleKey = null) => {
       const payload = {
         steps: steps.map((s) => ({
           preset: s.preset || null,
@@ -510,6 +518,7 @@ async function main() {
           gapMs: s.gap === undefined ? 200 : s.gap,
         })),
         repeatCount,
+        toggleKey: toggleKey || null,
       };
       await pEval(`(async () => {
         const mod = await import('./keymap.js');
@@ -519,7 +528,9 @@ async function main() {
           holdMs: s.holdMs,
           gapMs: s.gapMs,
         }));
-        await chrome.storage.local.set({ config: { steps, repeatCount: payload.repeatCount } });
+        const config = { steps, repeatCount: payload.repeatCount };
+        if (payload.toggleKey) config.toggleKey = mod.sanitizeToggleKey(payload.toggleKey);
+        await chrome.storage.local.set({ config });
         return true;
       })()`);
       await cdp.send('Page.reload', {}, popup.sessionId);
@@ -685,6 +696,17 @@ async function main() {
           })),
           presetBarDisplay: getComputedStyle(el('presetBar')).display,
           activeElementId: document.activeElement ? document.activeElement.id : null,
+          toggleKeycaps: Array.from(document.querySelectorAll('#toggleKeyBtn .keycaps kbd')).map((k) => k.textContent),
+          toggleRecording: el('toggleKeyBtn').dataset.recording === 'true',
+          toggleTitle: el('toggleKeyBtn').title,
+          toggleAria: el('toggleKeyBtn').getAttribute('aria-label'),
+          toggleKeyDisabled: el('toggleKeyBtn').disabled,
+          toggleResetHidden: el('toggleResetBtn').hidden,
+          toggleResetDisabled: el('toggleResetBtn').disabled,
+          toggleInvalid: el('toggleKeyBtn').classList.contains('invalid'),
+          footerNote: el('footerNote').textContent,
+          footerCompact: el('footer').classList.contains('footer-compact'),
+          footerText: el('footer').textContent.replace(/\\s+/g, ' ').trim(),
         };
       })()`);
 
@@ -723,6 +745,12 @@ async function main() {
       assert.equal(ui.presetRowHidden, false);
       assert.equal(ui.presetFormHidden, true);
       assert.equal(ui.presetConfirmHidden, true);
+      assert.deepEqual(ui.toggleKeycaps, ['Esc'], '默认暂停 / 继续键为 Esc');
+      assert.equal(ui.toggleResetHidden, true, '默认 Esc 时不显示“恢复默认”');
+      assert.equal(ui.toggleKeyDisabled, false);
+      assert.equal(ui.toggleRecording, false);
+      assert.equal(ui.footerCompact, false);
+      assert.match(ui.footerText, /暂停 \/ 继续键/);
 
       const { file, height } = await screenshot('01-idle');
       assert.ok(fs.statSync(file).size > 5000);
@@ -1825,6 +1853,242 @@ async function main() {
       }, { timeout: 5000, label: 'F5 user stop' });
       assert.equal(idle.lastResult.reason, 'user');
       assert.equal(idle.lastResult.error, null);
+      assert.equal(await getBadge(), '');
+    });
+
+    console.log('\n[3.5] 自定义暂停 / 继续键（默认 Esc）');
+
+    await check('自定义暂停 / 继续键：默认 Esc；点击底部键帽录制 F8 / 组合键并持久化；与序列按键冲突时拒绝；可恢复默认', async () => {
+      await setConfig([{ preset: 'KeyX', hold: 50, gap: 200 }], 0);
+      await activate(popup);
+      let ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['Esc']);
+      assert.equal(ui.toggleResetHidden, true);
+      assert.equal(ui.footerCompact, false);
+      assert.match(ui.toggleTitle, /当前：Esc/);
+      assert.match(ui.footerText, /暂停 \/ 继续键/);
+      assert.equal(ui.toggleKeyDisabled, false);
+
+      // 点击键帽进入录制，按 Esc 取消并保持 Esc
+      await pEval(`document.getElementById('toggleKeyBtn').click(); true`);
+      await sleep(60);
+      ui = await popupUiState();
+      assert.equal(ui.toggleRecording, true);
+      assert.equal(ui.footerNote, 'Esc 取消');
+      assert.equal(ui.toggleResetHidden, true);
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(80);
+      ui = await popupUiState();
+      assert.equal(ui.toggleRecording, false);
+      assert.deepEqual(ui.toggleKeycaps, ['Esc']);
+      assert.match(ui.toggleTitle, /当前：Esc/);
+
+      // 录制 F8：立即写入存储并显示“恢复默认”
+      await pEval(`document.getElementById('toggleKeyBtn').click(); true`);
+      await sleep(50);
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.toggleRecording, false);
+      assert.deepEqual(ui.toggleKeycaps, ['F8']);
+      assert.equal(ui.toggleResetHidden, false);
+      assert.equal(ui.footerCompact, false);
+      assert.match(ui.bannerText, /暂停 \/ 继续键已设为「F8」/);
+      assert.equal((await storageConfig()).toggleKey.code, 'F8');
+      assert.equal((await storageConfig()).toggleKey.label, 'F8');
+      let shot = await screenshot('13-toggle-f8');
+      assert.ok(shot.height <= 600, `自定义 F8 时弹窗高度应 ≤ 600px，实际 ${shot.height}px`);
+      console.log(`        toggle F8 screenshot: ${path.relative(ROOT, shot.file)} (${shot.height} css px)`);
+
+      // 重载弹窗后保留 F8
+      await cdp.send('Page.reload', {}, popup.sessionId);
+      await sleep(180);
+      await waitForPopupReady();
+      await sleep(100);
+      ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['F8']);
+      assert.equal(ui.toggleResetHidden, false);
+      assert.match(ui.toggleTitle, /当前：F8/);
+
+      // 试图把暂停键设为序列中已有的 X：拒绝并保留 F8
+      await pEval(`document.getElementById('toggleKeyBtn').click(); true`);
+      await sleep(50);
+      await dispatchKey(popup.sessionId, { key: 'x', code: 'KeyX', keyCode: 88 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.toggleRecording, false);
+      assert.deepEqual(ui.toggleKeycaps, ['F8']);
+      assert.match(ui.bannerText, /无法将「X」设为暂停 \/ 继续键：它已是第 1 个按键/);
+      assert.equal((await storageConfig()).toggleKey.code, 'F8');
+
+      // 录制目标按键时按 F8：拒绝并保持录制态，序列不变
+      await pEval(`document.getElementById('addStepBtn').click(); true`);
+      await sleep(60);
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.stepCount, 1);
+      assert.equal(ui.ghost, true, '冲突时应保持录制态，等待换一个按键');
+      assert.match(ui.bannerText, /「F8」已是暂停 \/ 继续键/);
+      assert.equal((await storageConfig()).steps.length, 1);
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(80);
+
+      // 组合键 Ctrl + Shift + K（CDP modifiers：Ctrl=2 Shift=8 → 10）
+      await pEval(`document.getElementById('toggleKeyBtn').click(); true`);
+      await sleep(50);
+      await dispatchKey(popup.sessionId, { key: 'K', code: 'KeyK', keyCode: 75, modifiers: 10 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['Ctrl', 'Shift', 'K']);
+      assert.equal(ui.footerCompact, true, '组合键较长时应收起底部说明避免溢出');
+      assert.equal((await storageConfig()).toggleKey.code, 'KeyK');
+      assert.deepEqual((await storageConfig()).toggleKey.modifiers, { alt: false, ctrl: true, meta: false, shift: true });
+      shot = await screenshot('14-toggle-combo');
+      assert.ok(shot.height <= 600, `组合键暂停键弹窗高度应 ≤ 600px，实际 ${shot.height}px`);
+      console.log(`        toggle combo screenshot: ${path.relative(ROOT, shot.file)} (${shot.height} css px)`);
+
+      // 点击“恢复默认”回到 Esc
+      await pEval(`document.getElementById('toggleResetBtn').click(); true`);
+      await sleep(140);
+      ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['Esc']);
+      assert.equal(ui.toggleResetHidden, true);
+      assert.equal(ui.footerCompact, false);
+      assert.equal((await storageConfig()).toggleKey.code, 'Escape');
+    });
+
+    let customTab = null;
+
+    await check('自定义暂停 / 继续键 F8 运行中生效：弹窗与网页均用 F8 暂停 / 继续，Esc 与合成 F8 不再误触发', async () => {
+      await setConfig([{ preset: 'KeyX', hold: 60, gap: 100 }], 0, {
+        code: 'F8',
+        key: 'F8',
+        keyCode: 119,
+      });
+      const ui0 = await popupUiState();
+      assert.deepEqual(ui0.toggleKeycaps, ['F8']);
+
+      // 另一个网页标签页用于真实 / 合成按键（content script 注入到所有网页）
+      customTab = await createTarget(`http://127.0.0.1:${httpPort}/target.html?client=custom-toggle`);
+      await waitUntil(
+        async () => evalIn(cdp, customTab.sessionId, `document.readyState === 'complete' && !!document.getElementById('box')`),
+        { label: 'custom toggle tab ready' }
+      );
+      await waitUntil(() => clientReports('custom-toggle').some((r) => r.kind === 'ready'), {
+        label: 'custom toggle tab reported ready',
+      });
+
+      await startFromPopup();
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active === true && state.toggleKeyLabel === 'F8' && state.count >= 2 ? state : null;
+      }, { timeout: 6000, label: 'F8 toggle session running' });
+
+      // 弹窗内按 F8：暂停并保持弹窗打开；再按 F8 继续
+      await activate(popup);
+      await waitUntil(async () => (await popupUiState()).actionMode === 'stop', { label: 'running UI before F8' });
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && state.paused ? state : null;
+      }, { timeout: 3000, label: 'paused by popup F8' });
+      assert.equal(await pEval(`1 + 1`), 2, '按 F8 暂停后弹窗应保持打开');
+      await waitUntil(async () => (await popupUiState()).statusState === 'paused', { label: 'popup paused UI via F8' });
+      assert.equal(await getBadge(), 'II');
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && !state.paused ? state : null;
+      }, { timeout: 3000, label: 'resumed by popup F8' });
+      assert.equal(await getBadge(), 'ON');
+
+      // 网页标签页：真实 Esc 不再暂停（暂停键已改为 F8）
+      await activate(customTab);
+      await dispatchKey(customTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(280);
+      let state = await getSWState();
+      assert.equal(state.active, true);
+      assert.equal(state.paused, false, '暂停键为 F8 时 Esc 不应再暂停');
+
+      // 页面脚本合成的 F8 不触发暂停
+      enqueueCommand('key', 'custom-toggle', { key: 'F8', code: 'F8', keyCode: 119 });
+      await waitUntil(
+        () => clientReports('custom-toggle').some((r) => r.kind === 'cmd' && r.cmd === 'key' && r.code === 'F8'),
+        { timeout: 3000, label: 'synthetic F8 dispatched' }
+      );
+      await sleep(220);
+      state = await getSWState();
+      assert.equal(state.paused, false, '合成 F8 不应暂停');
+
+      // 真实 F8 暂停，计数冻结；再按真实 F8 继续
+      await dispatchKey(customTab.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && state.paused ? state : null;
+      }, { timeout: 3000, label: 'paused by trusted F8 in page' });
+      assert.equal(await getBadge(), 'II');
+      await sleep(200);
+      const pausedCount = (await getSWState()).count;
+      await sleep(280);
+      assert.equal((await getSWState()).count, pausedCount, '暂停期间计数应冻结');
+      await dispatchKey(customTab.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && !state.paused && state.count > pausedCount ? state : null;
+      }, { timeout: 3000, label: 'resumed by trusted F8 in page' });
+
+      // 停止
+      await activate(popup);
+      await waitUntil(async () => (await popupUiState()).actionMode === 'stop', { label: 'F8 running UI before stop' });
+      await pEval(`document.getElementById('actionBtn').click(); true`);
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && !state.active && state.lastResult ? state : null;
+      }, { timeout: 5000, label: 'F8 session stopped' });
+      await waitUntil(async () => {
+        const ui = await popupUiState();
+        return ui.actionMode === 'start' && ui.toggleResetHidden === false;
+      }, { label: 'popup idle with F8 reset visible' });
+    });
+
+    await check('恢复默认 Esc 后，已打开的网页立即用 Esc 暂停 / 继续（无需刷新页面）', async () => {
+      await activate(popup);
+      await pEval(`document.getElementById('toggleResetBtn').click(); true`);
+      await sleep(140);
+      let ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['Esc']);
+      assert.equal(ui.toggleResetHidden, true);
+      assert.equal((await storageConfig()).toggleKey.code, 'Escape');
+
+      await startFromPopup();
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active === true && state.toggleKeyLabel === 'Esc' && state.count >= 2 ? state : null;
+      }, { timeout: 6000, label: 'Esc default session running after reset' });
+
+      // 复用 customTab（已打开且已注入 content script），不刷新页面直接按真实 Esc
+      await activate(customTab);
+      await dispatchKey(customTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && state.paused ? state : null;
+      }, { timeout: 3000, label: 'paused by Esc after reset' });
+      assert.equal(await getBadge(), 'II');
+      await dispatchKey(customTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && state.active && !state.paused ? state : null;
+      }, { timeout: 3000, label: 'resumed by Esc after reset' });
+      assert.equal(await getBadge(), 'ON');
+
+      await activate(popup);
+      await waitUntil(async () => (await popupUiState()).actionMode === 'stop', { label: 'running UI before final stop' });
+      await pEval(`document.getElementById('actionBtn').click(); true`);
+      await waitUntil(async () => {
+        const state = await getSWState();
+        return state && !state.active && state.lastResult ? state : null;
+      }, { timeout: 5000, label: 'final stop after reset' });
       assert.equal(await getBadge(), '');
     });
 

@@ -6,12 +6,20 @@
  *   {
  *     steps: [{ key, holdMs, gapMs }, ...], // 按顺序执行，1–12 个按键
  *     repeatCount: 0,                        // 0 表示无限循环，否则为循环轮数
+ *     toggleKey,                             // 暂停 / 继续键（默认 Esc，可自定义）
  *   }
  * 每个按键拥有独立的“按住时长”和“间隔时间”：按下 key，保持 holdMs 后抬起，
  * 再等待 gapMs，然后处理下一个按键；一轮的最后一个按键间隔结束后回到第 1 个按键。
  */
 
-import { getPresetKey, sanitizeKey, getReloadShortcut } from './keymap.js';
+import {
+  getPresetKey,
+  sanitizeKey,
+  sanitizeToggleKey,
+  getDefaultToggleKey,
+  keysEqual,
+  getReloadShortcut,
+} from './keymap.js';
 
 export const LIMITS = Object.freeze({
   stepCount: Object.freeze({ min: 1, max: 12 }),
@@ -31,7 +39,18 @@ export function createDefaultConfig() {
   return {
     steps: [createStep(getPresetKey('Space'))],
     repeatCount: 0,
+    toggleKey: getDefaultToggleKey(),
   };
+}
+
+/**
+ * 查找序列中与暂停 / 继续键相同的步骤下标；没有冲突时返回 -1。
+ * 用于在录制目标按键、套用预设等场景提前拦截冲突。
+ */
+export function findToggleConflict(steps, toggleKey) {
+  const toggle = toggleKey ? sanitizeToggleKey(toggleKey) : getDefaultToggleKey();
+  if (!toggle || !Array.isArray(steps)) return -1;
+  return steps.findIndex((step) => step && keysEqual(step.key, toggle));
 }
 
 function toIntegerInRange(value, { min, max }) {
@@ -73,6 +92,13 @@ export function validateConfig(input) {
   const raw = input && typeof input === 'object' ? input : {};
   const rawSteps = toRawSteps(raw);
 
+  // 暂停 / 继续键：缺省（旧存档、预设）按默认 Esc 处理；显式传入无效值则报错。
+  const hasToggle = raw.toggleKey !== undefined && raw.toggleKey !== null;
+  const toggleKey = hasToggle ? sanitizeToggleKey(raw.toggleKey) : getDefaultToggleKey();
+  if (hasToggle && !toggleKey) {
+    errors.toggleKey = '暂停 / 继续键无效，请重新录制。';
+  }
+
   const stepErrors = [];
   const steps = [];
 
@@ -90,10 +116,14 @@ export function validateConfig(input) {
 
       let key = null;
       if (isEscKey(step.key)) {
-        stepErr.key = `第 ${stepNo} 个按键不能是 Esc（Esc 已保留为暂停 / 继续键）。`;
+        stepErr.key = `第 ${stepNo} 个按键不能是 Esc（Esc 已保留为默认暂停 / 继续键，不能作为目标按键）。`;
       } else {
         key = sanitizeKey(step.key);
-        if (!key) stepErr.key = `第 ${stepNo} 个按键无效，请点击它重新录制。`;
+        if (!key) {
+          stepErr.key = `第 ${stepNo} 个按键无效，请点击它重新录制。`;
+        } else if (toggleKey && keysEqual(key, toggleKey)) {
+          stepErr.key = `第 ${stepNo} 个按键不能与暂停 / 继续键（${toggleKey.label}）相同，请更换其中一个。`;
+        }
       }
 
       const holdMs = toIntegerInRange(step.holdMs, LIMITS.holdMs);
@@ -125,7 +155,7 @@ export function validateConfig(input) {
 
   return {
     ok: true,
-    config: { steps, repeatCount },
+    config: { steps, repeatCount, toggleKey },
     errors: {},
   };
 }
@@ -141,6 +171,7 @@ export function firstValidationError(errors) {
       if (stepErr.gapMs) return stepErr.gapMs;
     }
   }
+  if (errors.toggleKey) return errors.toggleKey;
   if (errors.repeatCount) return errors.repeatCount;
   return null;
 }
@@ -155,6 +186,7 @@ export function sanitizeConfig(raw) {
     return {
       steps: fallback.steps,
       repeatCount: toIntegerInRange(raw.repeatCount, LIMITS.repeatCount) ?? 0,
+      toggleKey: sanitizeToggleKey(raw.toggleKey) || getDefaultToggleKey(),
     };
   }
 
@@ -170,6 +202,7 @@ export function sanitizeConfig(raw) {
   return {
     steps,
     repeatCount: toIntegerInRange(raw.repeatCount, LIMITS.repeatCount) ?? 0,
+    toggleKey: sanitizeToggleKey(raw.toggleKey) || getDefaultToggleKey(),
   };
 }
 

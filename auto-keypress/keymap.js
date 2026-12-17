@@ -110,17 +110,28 @@ export function formatKeyLabel(key, modifiers = {}) {
   return parts.join(' + ');
 }
 
+/** 默认的暂停 / 继续键（Esc）。 */
+const DEFAULT_TOGGLE_KEY_RAW = Object.freeze({
+  code: 'Escape',
+  key: 'Escape',
+  keyCode: 27,
+  location: 0,
+  modifiers: Object.freeze({ alt: false, ctrl: false, meta: false, shift: false }),
+});
+
 /**
  * 把任意来源的按键对象清洗为可安全持久化、可派发的结构。
- * 无效（缺少 key/code/keyCode、Esc、纯修饰键等）时返回 null。
+ * @param {object} raw 原始按键对象。
+ * @param {{ allowEscape?: boolean }} options allowEscape=true 时允许 Esc（用于暂停 / 继续键）。
+ * 无效（缺少 key/code/keyCode、纯修饰键等）时返回 null。
  */
-export function sanitizeKey(raw) {
+function sanitizeKeyInternal(raw, { allowEscape = false } = {}) {
   if (!raw || typeof raw !== 'object') return null;
 
   const key = typeof raw.key === 'string' ? raw.key : '';
   const code = typeof raw.code === 'string' ? raw.code.trim() : '';
   if (!key || !code || key.length > 32 || code.length > 40) return null;
-  if (key === 'Escape' || code === 'Escape') return null;
+  if (!allowEscape && (key === 'Escape' || code === 'Escape')) return null;
   if (NON_TARGET_KEYS.has(key)) return null;
 
   const modsRaw = raw.modifiers && typeof raw.modifiers === 'object' ? raw.modifiers : {};
@@ -160,6 +171,40 @@ export function sanitizeKey(raw) {
     modifiers,
     text,
   };
+}
+
+/**
+ * 目标按键清洗：Esc 被保留为默认的暂停 / 继续键，不能作为序列中的目标按键。
+ * 需要允许 Esc 时使用 sanitizeToggleKey。
+ */
+export function sanitizeKey(raw) {
+  return sanitizeKeyInternal(raw, { allowEscape: false });
+}
+
+/** 暂停 / 继续键清洗：允许 Esc，同样拒绝纯修饰键与锁定键。 */
+export function sanitizeToggleKey(raw) {
+  return sanitizeKeyInternal(raw, { allowEscape: true });
+}
+
+/** 返回默认暂停 / 继续键（Esc）的独立副本。 */
+export function getDefaultToggleKey() {
+  return sanitizeToggleKey(DEFAULT_TOGGLE_KEY_RAW);
+}
+
+/**
+ * 判断真实键盘事件是否与某个按键配置匹配（用于暂停 / 继续键与录制）。
+ * 修饰键必须完全一致（例如 Shift+F8 不会触发 F8）；主键优先按 code 比较，
+ * 这样不受键盘布局与 Shift 改变字符的影响。
+ */
+export function keyMatchesEvent(key, event) {
+  if (!key || typeof key !== 'object' || !event || typeof event !== 'object') return false;
+  const mods = key.modifiers || {};
+  if (Boolean(event.ctrlKey) !== Boolean(mods.ctrl)) return false;
+  if (Boolean(event.altKey) !== Boolean(mods.alt)) return false;
+  if (Boolean(event.shiftKey) !== Boolean(mods.shift)) return false;
+  if (Boolean(event.metaKey) !== Boolean(mods.meta)) return false;
+  if (key.code) return event.code === key.code;
+  return event.key === key.key;
 }
 
 /** 从弹窗录制到的真实键盘事件构造按键配置；不支持 / Esc 时返回 null。 */
