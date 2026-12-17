@@ -284,6 +284,20 @@ export function keysEqual(a, b) {
 }
 
 /**
+ * 判断两个按键在“作为快捷键 / 触发键”层面是否等价：
+ * 只比较修饰键与主键（优先 code，其次 key），忽略 text、label 等展示字段。
+ * 用于预设快捷键查重、与暂停 / 继续键和序列目标按键的冲突判断。
+ */
+export function keyBindingsEqual(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (toModifierMask(a.modifiers) !== toModifierMask(b.modifiers)) return false;
+  const aCode = typeof a.code === 'string' ? a.code : '';
+  const bCode = typeof b.code === 'string' ? b.code : '';
+  if (aCode && bCode) return aCode === bCode;
+  return (typeof a.key === 'string' ? a.key : '') === (typeof b.key === 'string' ? b.key : '');
+}
+
+/**
  * 识别浏览器级“刷新页面”快捷键：F5 / Shift+F5 / Ctrl+F5 / Ctrl+R / Ctrl+Shift+R / Meta+R。
  *
  * 为什么需要单独识别：CDP 的 Input.dispatchKeyEvent 只能把按键事件送到网页渲染进程，

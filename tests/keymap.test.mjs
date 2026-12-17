@@ -12,6 +12,7 @@ import {
   buildDispatchEvents,
   formatKeyLabel,
   keysEqual,
+  keyBindingsEqual,
   isModifierOnlyKey,
   toModifierMask,
   getReloadShortcut,
@@ -291,4 +292,20 @@ test('keyMatchesEvent：修饰键需完全一致，主键优先按 code 比较',
   assert.equal(keyMatchesEvent(combo, ev({ key: 'K', code: 'KeyK', ctrlKey: true })), false);
   assert.equal(keyMatchesEvent(null, ev()), false);
   assert.equal(keyMatchesEvent(esc, null), false);
+});
+
+test('keyBindingsEqual：按修饰键 + 主键（优先 code）比较快捷键绑定，忽略 label / text 差异', () => {
+  const k = sanitizeKey({ code: 'KeyK', key: 'k', keyCode: 75, text: 'k' });
+  const kUpper = sanitizeKey({ code: 'KeyK', key: 'K', keyCode: 75, text: 'K' });
+  const shiftK = sanitizeKey({ code: 'KeyK', key: 'K', keyCode: 75, modifiers: mods({ shift: true }) });
+  const j = sanitizeKey({ code: 'KeyJ', key: 'j', keyCode: 74 });
+
+  assert.equal(keyBindingsEqual(k, kUpper), true, '大小写 / 文本不同但 code 与修饰键一致视为同一绑定');
+  assert.equal(keyBindingsEqual(k, j), false);
+  assert.equal(keyBindingsEqual(k, shiftK), false, '修饰键必须完全一致');
+  assert.equal(keyBindingsEqual(k, { ...k, label: '改了展示名' }), true);
+  assert.equal(keyBindingsEqual(k, null), false);
+  assert.equal(keyBindingsEqual(null, k), false);
+  assert.equal(keyBindingsEqual(undefined, undefined), false);
+  assert.equal(keyBindingsEqual({ key: 'k', modifiers: mods() }, { key: 'k', modifiers: mods() }), true, '缺少 code 时按 key 比较');
 });

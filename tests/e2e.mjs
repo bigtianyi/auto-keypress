@@ -12,6 +12,9 @@
  *  - F5 / Ctrl+R 刷新快捷键：Page.reload 真实重载，刷新循环中可暂停 / 继续
  *  - 自定义暂停 / 继续键：默认 Esc，底部键帽录制 F8 / Ctrl+Shift+K、冲突拒绝、恢复默认、
  *    网页与弹窗按自定义键暂停 / 继续、Esc 与合成按键不误触发、storage 实时同步
+ *  - 预设快捷键：保存表单录制 / 沿用 / 清除快捷键、芯片徽标录制与清除、冲突拒绝、
+ *    网页真实按键 K 启动 / 暂停 / 继续预设 A、J 切换到预设 B、Esc 暂停、按键被拦截不输入网页、
+ *    弹窗内按快捷键触发、输入框内不误触发、storage 实时同步与重载后保留
  *  - 深色模式与未捕获异常检查
  */
 
@@ -499,6 +502,13 @@ async function main() {
         return null;
       }
     };
+    const getTitle = async () => {
+      try {
+        return await pEval(`chrome.action.getTitle({})`);
+      } catch (_) {
+        return null;
+      }
+    };
     const storageConfig = () =>
       pEval(`new Promise((resolve) => chrome.storage.local.get('config', (r) => resolve(r ? r.config : null)))`);
     const storagePresets = () =>
@@ -688,12 +698,29 @@ async function main() {
           presetNameValue: el('presetNameInput').value,
           presetEmpty: !!el('presetEmpty'),
           presetChipCount: presetChips.length,
-          presetChips: presetChips.map((chip) => ({
-            id: chip.dataset.id,
-            name: chip.querySelector('.preset-chip-apply').textContent,
-            active: chip.classList.contains('active'),
-            title: chip.title,
-          })),
+          presetChips: presetChips.map((chip) => {
+            const hkBtn = chip.querySelector('.preset-chip-hotkey');
+            const hkKbd = hkBtn ? Array.from(hkBtn.querySelectorAll('kbd')).map((k) => k.textContent) : [];
+            return {
+              id: chip.dataset.id,
+              name: chip.querySelector('.preset-chip-apply').textContent,
+              active: chip.classList.contains('active'),
+              title: chip.title,
+              hotkey: hkBtn ? {
+                recording: hkBtn.dataset.recording === 'true',
+                keycaps: hkKbd,
+                text: hkBtn.textContent.trim(),
+                title: hkBtn.title,
+                aria: hkBtn.getAttribute('aria-label'),
+              } : null,
+            };
+          }),
+          presetFormHotkeyRecording: el('presetHotkeyBtn').dataset.recording === 'true',
+          presetFormHotkeyKeycaps: Array.from(el('presetHotkeyBtn').querySelectorAll('kbd')).map((k) => k.textContent),
+          presetFormHotkeyText: el('presetHotkeyContent').textContent.trim(),
+          presetFormHotkeyTitle: el('presetHotkeyBtn').title,
+          presetFormHotkeyHasKey: el('presetHotkeyBtn').classList.contains('has-key'),
+          presetFormHotkeyInvalid: el('presetHotkeyBtn').classList.contains('invalid'),
           presetBarDisplay: getComputedStyle(el('presetBar')).display,
           activeElementId: document.activeElement ? document.activeElement.id : null,
           toggleKeycaps: Array.from(document.querySelectorAll('#toggleKeyBtn .keycaps kbd')).map((k) => k.textContent),
@@ -2090,6 +2117,541 @@ async function main() {
         return state && !state.active && state.lastResult ? state : null;
       }, { timeout: 5000, label: 'final stop after reset' });
       assert.equal(await getBadge(), '');
+    });
+
+    console.log('\n[3.6] 预设快捷键：每个预设独立快捷键（按一次启动 / 再按暂停 / 切换）');
+
+    await check('预设快捷键：保存表单录制 K（冲突拒绝、Esc 取消、可重录），保存后芯片显示 K 并持久化', async () => {
+      await clearStoredPresets();
+      await setConfig(
+        [
+          { key: { key: 'x', code: 'KeyX', keyCode: 88 }, hold: 40, gap: 60 },
+          { key: { key: '1', code: 'Digit1', keyCode: 49 }, hold: 40, gap: 60 },
+        ],
+        0
+      );
+      await activate(popup);
+      let ui = await popupUiState();
+      assert.equal(ui.presetChipCount, 0);
+
+      await pEval(`document.getElementById('savePresetBtn').click(); true`);
+      await sleep(100);
+      await setInput('presetNameInput', '预设 A');
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, false);
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, []);
+      assert.equal(ui.presetFormHotkeyText, '快捷键');
+      assert.equal(ui.presetFormHotkeyHasKey, false);
+      assert.match(ui.presetFormHotkeyTitle, /为这个预设设置快捷键/);
+
+      // 点击进入录制，按 Esc 取消
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(80);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, true);
+      assert.match(ui.presetFormHotkeyText, /请按键/);
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, false);
+      assert.equal(ui.presetFormHotkeyText, '快捷键');
+
+      // 按序列中已有的 X：拒绝并保持录制态
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(60);
+      await dispatchKey(popup.sessionId, { key: 'x', code: 'KeyX', keyCode: 88 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, true);
+      assert.equal(ui.bannerKind, 'error');
+      assert.match(ui.bannerText, /「X」已是当前序列中的第 1 个按键，不能同时作为快捷键/);
+      assert.equal(ui.presetFormHotkeyHasKey, false);
+
+      // 按 K：录制成功（尚未保存，不写入存储）
+      await dispatchKey(popup.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, false);
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, ['K']);
+      assert.equal(ui.presetFormHotkeyHasKey, true);
+      assert.match(ui.presetFormHotkeyTitle, /预设快捷键：K/);
+      assert.equal(ui.bannerHidden, true);
+      assert.equal((await storagePresets()).length, 0, '录制后尚未保存，不应写入存储');
+
+      // 重录：J → K
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(60);
+      await dispatchKey(popup.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, ['J']);
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(60);
+      await dispatchKey(popup.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, ['K']);
+
+      await pEval(`document.getElementById('presetSaveBtn').click(); true`);
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetFormHidden === true && cur.presetChipCount === 1;
+      }, { label: 'preset A with hotkey saved' });
+      await sleep(80);
+      ui = await popupUiState();
+      assert.equal(ui.bannerKind, 'success');
+      assert.match(ui.bannerText, /已保存预设「预设 A」（快捷键 K）/);
+      assert.equal(ui.presetChips[0].name, '预设 A');
+      assert.deepEqual(ui.presetChips[0].hotkey.keycaps, ['K']);
+      assert.equal(ui.presetChips[0].hotkey.recording, false);
+      assert.match(ui.presetChips[0].title, /快捷键 K$/);
+      assert.match(ui.presetChips[0].hotkey.title, /快捷键 K：按一次启动 \/ 暂停/);
+      let stored = await storagePresets();
+      assert.equal(stored.length, 1);
+      assert.equal(stored[0].hotkey.code, 'KeyK');
+      assert.equal(stored[0].hotkey.label, 'K');
+      assert.deepEqual(stored[0].hotkey.modifiers, { alt: false, ctrl: false, meta: false, shift: false });
+
+      const shot = await screenshot('15-preset-hotkey-saved');
+      assert.ok(shot.height <= 600, `带快捷键的预设弹窗高度应 ≤ 600px，实际 ${shot.height}px`);
+      console.log(`        preset hotkey screenshot: ${path.relative(ROOT, shot.file)} (${shot.height} css px)`);
+    });
+
+    await check('预设快捷键：第二个预设录制 J；同名更新时表单沿用原快捷键，Backspace 清除后可重录', async () => {
+      await setConfig(
+        [
+          { key: { key: 'a', code: 'KeyA', keyCode: 65 }, hold: 50, gap: 70 },
+          { key: { key: 'b', code: 'KeyB', keyCode: 66 }, hold: 50, gap: 70 },
+        ],
+        0
+      );
+      await activate(popup);
+      let ui = await popupUiState();
+      assert.equal(ui.presetChipCount, 1);
+      assert.deepEqual(ui.presetChips[0].hotkey.keycaps, ['K']);
+
+      await pEval(`document.getElementById('savePresetBtn').click(); true`);
+      await sleep(100);
+      ui = await popupUiState();
+      assert.equal(ui.presetNameValue, 'A → B');
+      assert.equal(ui.presetFormHotkeyText, '快捷键', '新名称无对应预设时不沿用快捷键');
+      await setInput('presetNameInput', '预设 B');
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(60);
+
+      // 按 K：已是预设 A 的快捷键，拒绝并保持录制态
+      await dispatchKey(popup.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, true);
+      assert.equal(ui.bannerKind, 'error');
+      assert.match(ui.bannerText, /「K」已是预设「预设 A」的快捷键，请换一个按键/);
+
+      // 按 J：录制成功并保存
+      await dispatchKey(popup.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, false);
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, ['J']);
+      await pEval(`document.getElementById('presetSaveBtn').click(); true`);
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetFormHidden === true && cur.presetChipCount === 2;
+      }, { label: 'preset B with hotkey saved' });
+      await sleep(80);
+      ui = await popupUiState();
+      assert.match(ui.bannerText, /已保存预设「预设 B」（快捷键 J）/);
+      assert.deepEqual(ui.presetChips.map((c) => c.hotkey.keycaps.join('')), ['K', 'J']);
+      assert.match(ui.presetChips[1].title, /快捷键 J$/);
+      let stored = await storagePresets();
+      assert.equal(stored.length, 2);
+      assert.equal(stored[1].name, '预设 B');
+      assert.equal(stored[1].hotkey.code, 'KeyJ');
+      assert.equal(stored[1].hotkey.label, 'J');
+
+      const shot = await screenshot('16-preset-hotkeys');
+      assert.ok(shot.height <= 600, `两个带快捷键的预设弹窗高度应 ≤ 600px，实际 ${shot.height}px`);
+      console.log(`        two preset hotkeys screenshot: ${path.relative(ROOT, shot.file)} (${shot.height} css px)`);
+
+      // 同名更新：表单沿用原快捷键 J 展示
+      await pEval(`document.getElementById('savePresetBtn').click(); true`);
+      await sleep(120);
+      ui = await popupUiState();
+      assert.equal(ui.presetNameValue, '预设 B');
+      assert.deepEqual(ui.presetFormHotkeyKeycaps, ['J'], '同名更新时表单应沿用并展示原快捷键');
+      assert.equal(ui.presetFormHotkeyHasKey, true);
+      assert.match(ui.presetFormHotkeyTitle, /沿用该预设的快捷键：J/);
+      const formShot = await screenshot('17-preset-form-hotkey');
+      assert.ok(formShot.height <= 600, `带快捷键按钮的保存表单弹窗高度应 ≤ 600px，实际 ${formShot.height}px`);
+      console.log(`        preset form hotkey screenshot: ${path.relative(ROOT, formShot.file)} (${formShot.height} css px)`);
+
+      // 点击录制后按 Backspace：清除快捷键（显示占位），保存后预设 B 不再有快捷键
+      await pEval(`document.getElementById('presetHotkeyBtn').click(); true`);
+      await sleep(60);
+      await dispatchKey(popup.sessionId, { key: 'Backspace', code: 'Backspace', keyCode: 8 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHotkeyRecording, false);
+      assert.equal(ui.presetFormHotkeyText, '快捷键');
+      assert.equal(ui.presetFormHotkeyHasKey, false);
+      await pEval(`document.getElementById('presetSaveBtn').click(); true`);
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetFormHidden === true && cur.bannerKind === 'success';
+      }, { label: 'preset B hotkey cleared by form' });
+      ui = await popupUiState();
+      assert.match(ui.bannerText, /已更新预设「预设 B」$/);
+      assert.deepEqual(ui.presetChips[1].hotkey.keycaps, []);
+      stored = await storagePresets();
+      assert.equal(stored[1].hotkey, null);
+      assert.equal(stored[0].hotkey.code, 'KeyK', '更新预设 B 不应影响预设 A 的快捷键');
+
+      // 芯片快捷键按钮重新录制 J
+      await pEval(`(() => { document.querySelectorAll('#presetChips .preset-chip')[1].querySelector('.preset-chip-hotkey').click(); return true; })()`);
+      await sleep(80);
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[1].hotkey.recording, true);
+      assert.match(ui.presetChips[1].hotkey.text, /按键…/);
+      await dispatchKey(popup.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetChips[1].hotkey.keycaps.join('') === 'J' && cur.bannerKind === 'success';
+      }, { label: 'chip hotkey J recorded' });
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[1].hotkey.recording, false);
+      assert.match(ui.bannerText, /预设「预设 B」快捷键已设为「J」/);
+      stored = await storagePresets();
+      assert.equal(stored[1].hotkey.code, 'KeyJ');
+    });
+
+    await check('预设快捷键：芯片录制拒绝与目标按键 / 其他预设快捷键 / 暂停键冲突；Backspace 清除后网页立即失效', async () => {
+      await activate(popup);
+      let ui = await popupUiState();
+
+      // 录制预设 B 快捷键时按 X（预设 A 中的目标按键）→ 拒绝
+      await pEval(`(() => { document.querySelectorAll('#presetChips .preset-chip')[1].querySelector('.preset-chip-hotkey').click(); return true; })()`);
+      await sleep(80);
+      await dispatchKey(popup.sessionId, { key: 'x', code: 'KeyX', keyCode: 88 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[1].hotkey.recording, true);
+      assert.equal(ui.bannerKind, 'error');
+      assert.match(ui.bannerText, /「X」已是预设「预设 A」中的第 1 个按键，不能同时作为快捷键/);
+
+      // 按 K（预设 A 的快捷键）→ 拒绝
+      await dispatchKey(popup.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[1].hotkey.recording, true);
+      assert.match(ui.bannerText, /「K」已是预设「预设 A」的快捷键，请换一个按键/);
+      assert.equal((await storagePresets())[1].hotkey.label, 'J', '冲突不应改动原快捷键');
+
+      // Esc 取消录制，弹窗保持打开
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(120);
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[1].hotkey.recording, false);
+      assert.deepEqual(ui.presetChips[1].hotkey.keycaps, ['J']);
+      assert.equal(await pEval(`1 + 1`), 2, '取消录制不应关闭弹窗');
+
+      // 暂停键设为 F8 后，预设快捷键不能录制 F8
+      await pEval(`document.getElementById('toggleKeyBtn').click(); true`);
+      await sleep(50);
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await sleep(140);
+      assert.equal((await storageConfig()).toggleKey.code, 'F8');
+      await pEval(`(() => { document.querySelectorAll('#presetChips .preset-chip')[0].querySelector('.preset-chip-hotkey').click(); return true; })()`);
+      await sleep(80);
+      await dispatchKey(popup.sessionId, { key: 'F8', code: 'F8', keyCode: 119 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetChips[0].hotkey.recording, true);
+      assert.equal(ui.bannerKind, 'error');
+      assert.match(ui.bannerText, /「F8」已是暂停 \/ 继续键，不能同时作为预设快捷键/);
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(100);
+      await pEval(`document.getElementById('toggleResetBtn').click(); true`);
+      await sleep(140);
+      assert.equal((await storageConfig()).toggleKey.code, 'Escape');
+      ui = await popupUiState();
+      assert.deepEqual(ui.toggleKeycaps, ['Esc']);
+
+      // Backspace 清除预设 A 的快捷键
+      await pEval(`(() => { document.querySelectorAll('#presetChips .preset-chip')[0].querySelector('.preset-chip-hotkey').click(); return true; })()`);
+      await sleep(80);
+      await dispatchKey(popup.sessionId, { key: 'Backspace', code: 'Backspace', keyCode: 8 });
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetChips[0].hotkey.recording === false && cur.bannerKind === 'info';
+      }, { label: 'chip hotkey A cleared' });
+      ui = await popupUiState();
+      assert.match(ui.bannerText, /已清除预设「预设 A」的快捷键/);
+      assert.deepEqual(ui.presetChips[0].hotkey.keycaps, []);
+      assert.match(ui.presetChips[0].hotkey.title, /为预设「预设 A」设置快捷键/);
+      let stored = await storagePresets();
+      assert.equal(stored[0].hotkey, null);
+      assert.equal(stored[1].hotkey.code, 'KeyJ');
+
+      // 已打开的网页立即生效：按 K 不再启动预设 A，按 J 仍可启动预设 B
+      assert.equal((await getSWState()).active, false);
+      await activate(customTab);
+      await dispatchKey(customTab.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await sleep(380);
+      let state = await getSWState();
+      assert.equal(state.active, false, '清除快捷键后按 K 不应再启动预设 A');
+      await dispatchKey(customTab.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetId === stored[1].id && s.count >= 2 ? s : null;
+      }, { timeout: 6000, label: 'preset B started by J after A hotkey cleared' });
+      await dispatchKey(customTab.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && s.paused ? s : null;
+      }, { timeout: 3000, label: 'preset B paused by J' });
+      await activate(popup);
+      // 已暂停状态下主按钮是“继续循环”，次按钮才是“停止”
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.statusState === 'paused' && cur.actionMode === 'resume' && cur.altMode === 'stop' ? cur : null;
+      }, { timeout: 4000, label: 'paused UI before stop after clear' });
+      await pEval(`document.getElementById('altBtn').click(); true`);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && !s.active && s.lastResult ? s : null;
+      }, { timeout: 5000, label: 'stopped after clear test' });
+      await waitUntil(async () => (await popupUiState()).actionMode === 'start', { label: 'popup idle after clear test' });
+
+      // 重新为预设 A 录制 K，恢复状态供后续运行测试使用
+      await pEval(`(() => { const b = document.getElementById('banner'); if (b && !b.hidden) document.getElementById('bannerClose').click(); document.querySelectorAll('#presetChips .preset-chip')[0].querySelector('.preset-chip-hotkey').click(); return true; })()`);
+      await sleep(80);
+      await dispatchKey(popup.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.presetChips[0].hotkey.keycaps.join('') === 'K' && cur.bannerKind === 'success';
+      }, { label: 'chip hotkey A re-recorded' });
+      assert.equal((await storagePresets())[0].hotkey.code, 'KeyK');
+    });
+
+    await check('网页内真实按键：K 启动 / 暂停 / 继续预设 A，J 切换到预设 B 并暂停，Esc 也可暂停，按键不输入网页', async () => {
+      const stored = await storagePresets();
+      const [presetA, presetB] = stored;
+      assert.equal(presetA.hotkey.code, 'KeyK');
+      assert.equal(presetB.hotkey.code, 'KeyJ');
+      assert.equal((await getSWState()).active, false);
+
+      // 准备：焦点在网页输入框并清空，验证快捷键 K 不会输入到网页
+      await activate(customTab);
+      enqueueCommand('clear-box', 'custom-toggle');
+      enqueueCommand('focus-box', 'custom-toggle');
+      await waitUntil(
+        () => clientReports('custom-toggle').some((r) => r.kind === 'cmd' && r.cmd === 'focus-box'),
+        { timeout: 3000, label: 'custom tab box focused' }
+      );
+      await sleep(160);
+      const keyKDownBefore = trustedEvents('custom-toggle').filter((r) => r.event.type === 'keydown' && r.event.code === 'KeyK').length;
+
+      await dispatchKey(customTab.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetId === presetA.id && s.presetName === '预设 A' && s.count >= 4 ? s : null;
+      }, { timeout: 6000, label: 'preset A started by K in page' });
+      assert.equal(await getBadge(), 'ON');
+      assert.match(await getTitle(), /运行中（预设「预设 A」· 按 Esc 暂停）/);
+      assert.equal(
+        trustedEvents('custom-toggle').filter((r) => r.event.type === 'keydown' && r.event.code === 'KeyK').length,
+        keyKDownBefore,
+        '快捷键 K 的 keydown 应被拦截，不传给网页'
+      );
+      await sleep(180);
+      const hb = clientReports('custom-toggle').filter((r) => r.kind === 'heartbeat').at(-1) || {};
+      const boxValue = hb.boxValue || '';
+      assert.equal(hb.active, 'box', '输入框应保持焦点');
+      assert.ok(!boxValue.includes('k'), `快捷键 K 不应输入到输入框，实际值：${boxValue}`);
+      assert.ok(boxValue.includes('x') && boxValue.includes('1'), `预设 A 的 X / 1 应正常输入，实际值：${boxValue}`);
+
+      // 再按 K：暂停，计数冻结
+      await dispatchKey(customTab.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && s.paused ? s : null;
+      }, { timeout: 3000, label: 'preset A paused by K' });
+      assert.equal(await getBadge(), 'II');
+      assert.match(await getTitle(), /已暂停（预设「预设 A」· 按 Esc 继续）/);
+      const pausedCount = (await getSWState()).count;
+      await sleep(260);
+      assert.equal((await getSWState()).count, pausedCount, '暂停期间计数应冻结');
+
+      // 再按 K：继续
+      await dispatchKey(customTab.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.count > pausedCount ? s : null;
+      }, { timeout: 3000, label: 'preset A resumed by K' });
+      assert.equal(await getBadge(), 'ON');
+
+      // 按 J：停止预设 A 并切换到预设 B（运行中）
+      await dispatchKey(customTab.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetId === presetB.id && s.presetName === '预设 B' && s.count >= 3 ? s : null;
+      }, { timeout: 6000, label: 'switched to preset B by J' });
+      assert.equal(await getBadge(), 'ON');
+      assert.match(await getTitle(), /运行中（预设「预设 B」· 按 Esc 暂停）/);
+
+      // 按 J 暂停预设 B
+      await dispatchKey(customTab.sessionId, { key: 'j', code: 'KeyJ', keyCode: 74 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && s.paused && s.presetId === presetB.id ? s : null;
+      }, { timeout: 3000, label: 'preset B paused by J' });
+      assert.equal(await getBadge(), 'II');
+
+      // 预设 B 暂停中按 K：切换到预设 A 并直接运行
+      await dispatchKey(customTab.sessionId, { key: 'k', code: 'KeyK', keyCode: 75 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetId === presetA.id && s.count >= 2 ? s : null;
+      }, { timeout: 6000, label: 'switched from paused B to running A by K' });
+      assert.equal(await getBadge(), 'ON');
+
+      // 网页内 Esc：暂停预设 A，再按 Esc 继续
+      await dispatchKey(customTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && s.paused && s.presetId === presetA.id ? s : null;
+      }, { timeout: 3000, label: 'preset A paused by Esc' });
+      assert.equal(await getBadge(), 'II');
+      await dispatchKey(customTab.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused ? s : null;
+      }, { timeout: 3000, label: 'preset A resumed by Esc' });
+
+      // 打开弹窗：运行面板显示预设名称，点击停止
+      await activate(popup);
+      await waitUntil(async () => {
+        const cur = await popupUiState();
+        return cur.actionMode === 'stop' && cur.statusState === 'running' ? cur : null;
+      }, { label: 'popup shows running preset session' });
+      let ui = await popupUiState();
+      assert.equal(ui.liveHidden, false);
+      assert.equal(ui.liveTitle, '正在循环 · 预设「预设 A」');
+      await pEval(`document.getElementById('actionBtn').click(); true`);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && !s.active && s.lastResult ? s : null;
+      }, { timeout: 5000, label: 'preset session stopped from popup' });
+      await waitUntil(async () => (await popupUiState()).actionMode === 'start', { label: 'popup idle after preset stop' });
+      await sleep(100);
+      ui = await popupUiState();
+      assert.equal(ui.liveHidden, true);
+      assert.equal(await getBadge(), '');
+      assert.equal(await getTitle(), '按键连发器');
+    });
+
+    await check('弹窗内按快捷键：K 启动预设 A，J 切换预设 B，再按 J 暂停，Esc 继续；输入框内不误触发；重载后仍保留', async () => {
+      // 激活普通网页作为目标标签页（弹窗内触发时由后台选取当前活动标签页）
+      await activate(targetA);
+      await pEval(`(() => { const b = document.getElementById('banner'); if (b && !b.hidden) document.getElementById('bannerClose').click(); if (document.activeElement) document.activeElement.blur(); return true; })()`);
+      await sleep(120);
+      let ui = await popupUiState();
+      assert.equal(ui.presetChipCount, 2);
+      assert.deepEqual(ui.presetChips.map((c) => c.hotkey.keycaps.join('')), ['K', 'J']);
+
+      // 弹窗内按 K：启动预设 A（弹窗内监听 window keydown，这里直接派发同样的事件对象；
+      // 不用 CDP Input 是为了避免 headless 下输入事件切换活动标签页，干扰后台对当前网页的选取）
+      const popupKey = async (key, code, keyCode) => {
+        await pEval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, code: ${JSON.stringify(code)}, keyCode: ${keyCode}, which: ${keyCode}, bubbles: true, cancelable: true })); true`);
+        await sleep(80);
+      };
+      await popupKey('k', 'KeyK', 75);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetName === '预设 A' && s.count >= 2 ? s : null;
+      }, { timeout: 6000, label: 'preset A started by popup K' });
+      assert.equal(await pEval(`1 + 1`), 2, '弹窗内按快捷键不应关闭弹窗');
+      await waitUntil(async () => (await popupUiState()).liveTitle === '正在循环 · 预设「预设 A」', {
+        label: 'popup live title preset A',
+      });
+
+      // 按 J：切换到预设 B
+      await popupKey('j', 'KeyJ', 74);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused && s.presetName === '预设 B' && s.count >= 2 ? s : null;
+      }, { timeout: 6000, label: 'preset B switched by popup J' });
+      await waitUntil(async () => (await popupUiState()).liveTitle === '正在循环 · 预设「预设 B」', {
+        label: 'popup live title preset B',
+      });
+
+      // 再按 J：暂停
+      await popupKey('j', 'KeyJ', 74);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && s.paused && s.presetName === '预设 B' ? s : null;
+      }, { timeout: 3000, label: 'preset B paused by popup J' });
+      await waitUntil(async () => (await popupUiState()).liveTitle === '已暂停 · 预设「预设 B」', {
+        label: 'popup paused title preset B',
+      });
+      assert.equal(await getBadge(), 'II');
+
+      // 按 Esc：继续
+      await popupKey('Escape', 'Escape', 27);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && s.active && !s.paused ? s : null;
+      }, { timeout: 3000, label: 'preset B resumed by popup Esc' });
+
+      // 停止
+      await pEval(`document.getElementById('actionBtn').click(); true`);
+      await waitUntil(async () => {
+        const s = await getSWState();
+        return s && !s.active && s.lastResult ? s : null;
+      }, { timeout: 5000, label: 'preset session stopped before input test' });
+      await waitUntil(async () => (await popupUiState()).actionMode === 'start', { label: 'popup idle before input test' });
+      await sleep(100);
+
+      // 保存表单输入框内按 K / J：正常输入文字，不触发预设快捷键
+      await pEval(`document.getElementById('savePresetBtn').click(); true`);
+      await sleep(100);
+      await pEval(`(() => { const el = document.getElementById('presetNameInput'); el.focus(); el.select(); return true; })()`);
+      for (const ch of ['k', 'j']) {
+        const vk = ch === 'k' ? 75 : 74;
+        const code = ch === 'k' ? 'KeyK' : 'KeyJ';
+        await cdp.send(
+          'Input.dispatchKeyEvent',
+          { type: 'keyDown', key: ch, code, text: ch, unmodifiedText: ch, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk },
+          popup.sessionId
+        );
+        await cdp.send(
+          'Input.dispatchKeyEvent',
+          { type: 'keyUp', key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk },
+          popup.sessionId
+        );
+        await sleep(60);
+      }
+      await sleep(180);
+      ui = await popupUiState();
+      assert.equal(ui.presetNameValue, 'kj', '输入框获得焦点时快捷键应作为普通文字输入');
+      let state = await getSWState();
+      assert.equal(state.active, false, '输入框内按键不应启动预设');
+      // Esc 关闭保存表单，回到列表
+      await dispatchKey(popup.sessionId, { key: 'Escape', code: 'Escape', keyCode: 27 });
+      await sleep(140);
+      ui = await popupUiState();
+      assert.equal(ui.presetFormHidden, true);
+      assert.equal(ui.presetRowHidden, false);
+
+      // 重载弹窗后快捷键仍保留
+      await cdp.send('Page.reload', {}, popup.sessionId);
+      await sleep(220);
+      await waitForPopupReady();
+      await sleep(120);
+      ui = await popupUiState();
+      assert.deepEqual(ui.presetChips.map((c) => c.hotkey.keycaps.join('')), ['K', 'J']);
+      assert.match(ui.presetChips[0].title, /快捷键 K$/);
+      assert.match(ui.presetChips[1].title, /快捷键 J$/);
     });
 
     console.log('\n[4] 深色模式与收尾检查');

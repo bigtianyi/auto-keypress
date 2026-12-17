@@ -10,19 +10,26 @@ import {
   sanitizePresetList,
   findPresetByName,
   findPresetById,
+  findPresetByHotkey,
+  findHotkeyConflict,
+  describeHotkeyConflict,
   savePreset,
+  setPresetHotkey,
   removePreset,
   presetConfig,
   configSignature,
   findMatchingPreset,
   describePreset,
 } from '../auto-keypress/presets.js';
-import { getPresetKey } from '../auto-keypress/keymap.js';
+import { getPresetKey, sanitizeKey, sanitizeToggleKey, getDefaultToggleKey } from '../auto-keypress/keymap.js';
 import { validateConfig } from '../auto-keypress/config.js';
 
 const A = () => getPresetKey('KeyA');
 const X = () => getPresetKey('KeyX');
 const ONE = () => getPresetKey('Digit1');
+const K = () => sanitizeKey({ code: 'KeyK', key: 'k', keyCode: 75 });
+const J = () => sanitizeKey({ code: 'KeyJ', key: 'j', keyCode: 74 });
+const F8 = () => sanitizeKey({ code: 'F8', key: 'F8', keyCode: 119 });
 
 function step(key, holdMs, gapMs) {
   return { key, holdMs, gapMs };
@@ -237,7 +244,8 @@ test('sanitizePreset：逐字段校验，丢弃无效条目并允许 id 缺失',
     extra: 'ignored',
   };
   const clean = sanitizePreset(valid);
-  assert.deepEqual(Object.keys(clean).sort(), ['createdAt', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
+  assert.deepEqual(Object.keys(clean).sort(), ['createdAt', 'hotkey', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
+  assert.equal(clean.hotkey, null, '旧存档没有快捷键时默认为 null');
   assert.equal(clean.name, 'AB 循环');
   assert.equal(clean.id, 'p_1');
   assert.equal(clean.createdAt, 100);
@@ -417,7 +425,7 @@ test('预设只保存按键序列与循环次数，不保存全局暂停 / 继�
     toggleKey: { code: 'Escape', key: 'Escape', keyCode: 27, modifiers: { alt: false, ctrl: false, meta: false, shift: false } },
   }, { now: 1, idFactory: () => 'p_f8' });
   assert.equal(saved.ok, true);
-  assert.deepEqual(Object.keys(saved.preset).sort(), ['createdAt', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
+  assert.deepEqual(Object.keys(saved.preset).sort(), ['createdAt', 'hotkey', 'id', 'name', 'repeatCount', 'steps', 'updatedAt']);
   assert.equal('toggleKey' in saved.preset, false);
   assert.equal('toggleKey' in saved.preset.steps[1], false);
 
@@ -458,4 +466,239 @@ test('完整流程：保存 A → B 循环为预设 → 改动当前配置 → �
   assert.equal(removed.removed.name, 'X1 循环');
   assert.deepEqual(removed.list, []);
   assert.equal(findMatchingPreset(removed.list, restored), null);
+});
+
+test('savePreset：保存 / 更新 / 清除预设快捷键；未指定时更新沿用原快捷键', () => {
+  const noKey = savePreset([], '无快捷键', abConfig(), { now: 1, idFactory: () => 'p_0' });
+  assert.equal(noKey.ok, true);
+  assert.equal(noKey.preset.hotkey, null);
+
+  const first = savePreset([], '预设 A', abConfig(), {
+    now: 10,
+    idFactory: () => 'p_a',
+    hotkey: K(),
+    toggleKey: getDefaultToggleKey(),
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.preset.hotkey.code, 'KeyK');
+  assert.equal(first.preset.hotkey.label, 'K');
+
+  // 同名更新且不传 hotkey：沿用原快捷键
+  const updated = savePreset(
+    first.list,
+    '预设 A',
+    { steps: [step(ONE(), 30, 60)], repeatCount: 2 },
+    { now: 20 }
+  );
+  assert.equal(updated.ok, true);
+  assert.equal(updated.replaced, true);
+  assert.equal(updated.preset.hotkey.code, 'KeyK');
+
+  // 显式传 null：清除快捷键
+  const cleared = savePreset(
+    updated.list,
+    '预设 A',
+    { steps: [step(ONE(), 30, 60)], repeatCount: 2 },
+    { now: 30, hotkey: null }
+  );
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.preset.hotkey, null);
+
+  // 显式传新按键：替换快捷键
+  const replaced = savePreset(
+    cleared.list,
+    '预设 A',
+    { steps: [step(ONE(), 30, 60)], repeatCount: 2 },
+    { now: 40, hotkey: J(), toggleKey: getDefaultToggleKey() }
+  );
+  assert.equal(replaced.ok, true);
+  assert.equal(replaced.preset.hotkey.code, 'KeyJ');
+});
+
+test('savePreset：拒绝与暂停键、其他预设快捷键或目标按键冲突的快捷键', () => {
+  const toggleF8 = sanitizeToggleKey({ code: 'F8', key: 'F8', keyCode: 119 });
+  const presetA = savePreset([], '预设 A', abConfig(), { hotkey: K(), now: 1, idFactory: () => 'p_a' });
+  const presetB = savePreset(presetA.list, '预设 B', { steps: [step(J(), 30, 60)], repeatCount: 0 }, {
+    hotkey: null,
+    now: 2,
+    idFactory: () => 'p_b',
+  });
+
+  const conflictToggle = savePreset([], '用 F8', { steps: [step(X(), 30, 60)], repeatCount: 0 }, {
+    hotkey: F8(),
+    toggleKey: toggleF8,
+  });
+  assert.equal(conflictToggle.ok, false);
+  assert.equal(conflictToggle.field, 'hotkey');
+  assert.match(conflictToggle.error, /暂停 \/ 继续键/);
+
+  const duplicate = savePreset(presetB.list, '预设 C', { steps: [step(ONE(), 30, 60)], repeatCount: 0 }, {
+    hotkey: K(),
+    toggleKey: getDefaultToggleKey(),
+  });
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.field, 'hotkey');
+  assert.match(duplicate.error, /已是预设「预设 A」的快捷键/);
+
+  const ownStep = savePreset([], '包含 K', { steps: [step(K(), 30, 60)], repeatCount: 0 }, {
+    hotkey: K(),
+    toggleKey: getDefaultToggleKey(),
+  });
+  assert.equal(ownStep.ok, false);
+  assert.equal(ownStep.field, 'hotkey');
+  assert.match(ownStep.error, /已是当前序列中的第 1 个按键/);
+
+  const otherStep = savePreset(presetB.list, '用 J', { steps: [step(ONE(), 30, 60)], repeatCount: 0 }, {
+    hotkey: J(),
+    toggleKey: getDefaultToggleKey(),
+  });
+  assert.equal(otherStep.ok, false);
+  assert.match(otherStep.error, /已是预设「预设 B」中的第 1 个按键/);
+
+  // 更新自身时，原快捷键不算重复；但若新序列包含该快捷键则拒绝
+  const selfUpdate = savePreset(presetA.list, '预设 A', abConfig(3), { now: 9, hotkey: K() });
+  assert.equal(selfUpdate.ok, true);
+  assert.equal(selfUpdate.preset.hotkey.code, 'KeyK');
+
+  const stepAdded = savePreset(presetA.list, '预设 A', { steps: [step(K(), 30, 60)], repeatCount: 0 }, {
+    now: 10,
+    hotkey: undefined,
+  });
+  assert.equal(stepAdded.ok, false);
+  assert.equal(stepAdded.field, 'hotkey');
+  assert.match(stepAdded.error, /已是当前序列中的第 1 个按键/);
+
+  // 无效快捷键（Esc）被拒绝
+  const escHotkey = savePreset([], 'Esc 快捷键', abConfig(), { hotkey: { key: 'Escape', code: 'Escape', keyCode: 27 } });
+  assert.equal(escHotkey.ok, false);
+  assert.equal(escHotkey.field, 'hotkey');
+});
+
+test('sanitizePreset / sanitizePresetList：无效快捷键置空；与目标按键冲突或重复的快捷键被丢弃', () => {
+  const cleanOne = sanitizePreset({
+    id: 'p_1',
+    name: 'A',
+    steps: [step(X(), 30, 60)],
+    repeatCount: 0,
+    hotkey: K(),
+  });
+  assert.equal(cleanOne.hotkey.code, 'KeyK');
+  assert.notEqual(cleanOne.hotkey, undefined);
+
+  const list = sanitizePresetList([
+    { id: 'p_1', name: 'A', steps: [step(X(), 30, 60)], repeatCount: 0, hotkey: K() },
+    { id: 'p_2', name: 'B', steps: [step(A(), 30, 60)], repeatCount: 0, hotkey: { ...K(), key: 'K', text: 'K' } },
+    { id: 'p_3', name: 'C', steps: [step(J(), 30, 60)], repeatCount: 0, hotkey: J() },
+    { id: 'p_4', name: 'D', steps: [step(ONE(), 30, 60)], repeatCount: 0, hotkey: { key: 'Escape', code: 'Escape', keyCode: 27 } },
+    { id: 'p_5', name: 'E', steps: [step(ONE(), 30, 60)], repeatCount: 0, hotkey: { key: 'Shift', code: 'ShiftLeft', keyCode: 16 } },
+  ]);
+  assert.equal(list[0].hotkey.code, 'KeyK', '第一个快捷键保留');
+  assert.equal(list[1].hotkey, null, '重复快捷键只保留先出现的');
+  assert.equal(list[2].hotkey, null, '与目标按键相同的快捷键被丢弃');
+  assert.equal(list[3].hotkey, null, 'Esc 不能作为预设快捷键');
+  assert.equal(list[4].hotkey, null, '纯修饰键不能作为预设快捷键');
+});
+
+test('setPresetHotkey：为已有预设设置 / 清除快捷键，冲突时拒绝且不修改原列表', () => {
+  const base = sanitizePresetList([
+    { id: 'p_a', name: '预设 A', steps: [step(X(), 30, 60)], repeatCount: 0, hotkey: null, createdAt: 1, updatedAt: 1 },
+    { id: 'p_b', name: '预设 B', steps: [step(A(), 30, 60)], repeatCount: 0, hotkey: K(), createdAt: 1, updatedAt: 1 },
+  ]);
+
+  const set = setPresetHotkey(base, 'p_a', J(), { now: 100, toggleKey: getDefaultToggleKey() });
+  assert.equal(set.ok, true);
+  assert.equal(set.preset.hotkey.code, 'KeyJ');
+  assert.equal(set.preset.updatedAt, 100);
+  assert.equal(findPresetById(set.list, 'p_b').hotkey.code, 'KeyK', '其他预设不变');
+  assert.equal(base[0].hotkey, null, '原列表不被修改');
+
+  const duplicate = setPresetHotkey(set.list, 'p_a', K(), { toggleKey: getDefaultToggleKey() });
+  assert.equal(duplicate.ok, false);
+  assert.match(duplicate.error, /已是预设「预设 B」的快捷键/);
+
+  const ownStep = setPresetHotkey(set.list, 'p_a', X(), { toggleKey: getDefaultToggleKey() });
+  assert.equal(ownStep.ok, false);
+  assert.match(ownStep.error, /已是预设「预设 A」中的第 1 个按键/);
+
+  const otherStep = setPresetHotkey(set.list, 'p_a', A(), { toggleKey: getDefaultToggleKey() });
+  assert.equal(otherStep.ok, false);
+  assert.match(otherStep.error, /已是预设「预设 B」中的第 1 个按键/);
+
+  const toggleF8 = sanitizeToggleKey({ code: 'F8', key: 'F8', keyCode: 119 });
+  const toggleConflict = setPresetHotkey(set.list, 'p_a', F8(), { toggleKey: toggleF8 });
+  assert.equal(toggleConflict.ok, false);
+  assert.match(toggleConflict.error, /暂停 \/ 继续键/);
+
+  const invalid = setPresetHotkey(set.list, 'p_a', { key: 'Escape', code: 'Escape', keyCode: 27 });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /不能作为预设快捷键/);
+
+  const cleared = setPresetHotkey(set.list, 'p_a', null, { now: 200 });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.preset.hotkey, null);
+
+  const missing = setPresetHotkey(set.list, 'p_missing', J());
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /不存在/);
+});
+
+test('findPresetByHotkey / findHotkeyConflict / describeHotkeyConflict：快捷键查找与冲突描述', () => {
+  const list = sanitizePresetList([
+    { id: 'p_a', name: '预设 A', steps: [step(X(), 30, 60)], repeatCount: 0, hotkey: K() },
+    { id: 'p_b', name: '预设 B', steps: [step(A(), 30, 60)], repeatCount: 0, hotkey: null },
+  ]);
+
+  assert.equal(findPresetByHotkey(list, K()).id, 'p_a');
+  assert.equal(findPresetByHotkey(list, { ...K(), key: 'K', text: 'K' }).id, 'p_a', '大小写 / 文本不同仍匹配');
+  assert.equal(findPresetByHotkey(list, J()), null);
+  assert.equal(findPresetByHotkey(null, K()), null);
+  assert.equal(findPresetByHotkey(list, null), null);
+
+  assert.deepEqual(findHotkeyConflict(list, K(), { toggleKey: getDefaultToggleKey() }), {
+    type: 'preset-hotkey',
+    presetId: 'p_a',
+    presetName: '预设 A',
+  });
+  assert.deepEqual(findHotkeyConflict(list, K(), { excludePresetId: 'p_a', steps: [] }), null);
+  assert.deepEqual(findHotkeyConflict(list, A(), { steps: [step(A(), 30, 60)] }), {
+    type: 'step',
+    source: 'steps',
+    index: 0,
+  });
+  assert.deepEqual(findHotkeyConflict(list, X(), { steps: [] }), {
+    type: 'step',
+    source: 'preset',
+    presetId: 'p_a',
+    presetName: '预设 A',
+    index: 0,
+  });
+  const toggleF8 = sanitizeToggleKey({ code: 'F8', key: 'F8', keyCode: 119 });
+  assert.deepEqual(findHotkeyConflict(list, F8(), { toggleKey: toggleF8 }), { type: 'toggle' });
+
+  assert.match(
+    describeHotkeyConflict({ type: 'toggle' }, K()),
+    /^「K」已是暂停 \/ 继续键，不能同时作为预设快捷键/
+  );
+  assert.match(
+    describeHotkeyConflict({ type: 'preset-hotkey', presetName: '预设 A' }, K()),
+    /^「K」已是预设「预设 A」的快捷键/
+  );
+  assert.match(
+    describeHotkeyConflict({ type: 'step', source: 'steps', index: 1 }, K(), { ownStepsLabel: '当前序列' }),
+    /^「K」已是当前序列中的第 2 个按键/
+  );
+  assert.match(
+    describeHotkeyConflict({ type: 'step', source: 'preset', presetName: '预设 B', index: 0 }, K()),
+    /^「K」已是预设「预设 B」中的第 1 个按键/
+  );
+  assert.equal(describeHotkeyConflict(null, K()), null);
+});
+
+test('预设快捷键不影响配置匹配：相同序列与轮数但快捷键不同仍视为同一预设配置', () => {
+  const saved = savePreset([], '预设 A', abConfig(2), { hotkey: K(), idFactory: () => 'p_a' });
+  assert.equal(saved.ok, true);
+  assert.equal(findMatchingPreset(saved.list, abConfig(2)).id, 'p_a');
+  const cfg = presetConfig(saved.preset);
+  assert.equal('hotkey' in cfg, false, '套用预设时不包含快捷键设置');
+  assert.equal('hotkey' in saved.preset, true);
 });

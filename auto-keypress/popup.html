@@ -72,6 +72,9 @@
 
             <form class="preset-row preset-form" id="presetForm" hidden novalidate>
               <input id="presetNameInput" type="text" maxlength="16" placeholder="预设名称，如 AB 循环" autocomplete="off" spellcheck="false" aria-label="预设名称">
+              <button type="button" class="preset-hotkey" id="presetHotkeyBtn" title="设置预设快捷键（可选，例如 K）" aria-label="设置预设快捷键（可选）">
+                <span class="preset-hotkey-content" id="presetHotkeyContent"></span>
+              </button>
               <button type="submit" class="preset-ok" id="presetSaveBtn">保存</button>
               <button type="button" class="preset-cancel" id="presetCancelBtn">取消</button>
             </form>

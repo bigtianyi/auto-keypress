@@ -30,8 +30,13 @@ import {
   validatePresetName,
   sanitizePresetList,
   findPresetById,
+  findPresetByName,
+  findPresetByHotkey,
   findMatchingPreset,
+  findHotkeyConflict,
+  describeHotkeyConflict,
   savePreset,
+  setPresetHotkey,
   removePreset,
   presetConfig,
   describePreset,
@@ -75,6 +80,8 @@ const els = {
   savePresetBtn: byId('savePresetBtn'),
   presetForm: byId('presetForm'),
   presetNameInput: byId('presetNameInput'),
+  presetHotkeyBtn: byId('presetHotkeyBtn'),
+  presetHotkeyContent: byId('presetHotkeyContent'),
   presetSaveBtn: byId('presetSaveBtn'),
   presetCancelBtn: byId('presetCancelBtn'),
   presetConfirm: byId('presetConfirm'),
@@ -99,6 +106,8 @@ const REMOVE_ICON = '<svg viewBox="0 0 14 14" width="12" height="12" fill="none"
 
 const EDIT_ICON = '<svg class="toggle-edit" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M8.35 1.9l1.75 1.75L4.3 9.45l-2.3.55.55-2.3 5.8-5.8Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round"/></svg>';
 
+const HOTKEY_ICON = '<svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true"><rect x="1.4" y="3.4" width="11.2" height="7.2" rx="1.8" stroke="currentColor" stroke-width="1.2"/><path d="M4 6.1h.01M6.2 6.1h.01M8.4 6.1h.01M10.6 6.1h.01M4.4 8.3h5.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+
 function emptyRuntimeState() {
   return {
     active: false,
@@ -116,6 +125,8 @@ function emptyRuntimeState() {
     holdMs: null,
     gapMs: null,
     repeatCount: null,
+    presetId: null,
+    presetName: null,
     lastResult: null,
   };
 }
@@ -134,6 +145,8 @@ let savedPresets = []; // 已保存的预设列表
 let presetBarMode = 'list'; // 'list' | 'save' | 'confirmDelete'
 let pendingDeleteId = null; // 待确认删除的预设 id
 let activePresetId = null; // 当前配置与某个预设完全一致时，该预设的 id
+let presetFormHotkey = null; // 保存表单中已录制的预设快捷键（点击“保存”后生效）
+let presetFormHotkeyCleared = false; // 保存表单中是否主动清除了原有快捷键
 
 const FIXED_REPEAT_ERROR = '指定次数需为 1–1000000 之间的整数（不限次数请选择“无限循环”）。';
 
@@ -298,7 +311,8 @@ function renderPresetChips() {
     chip.dataset.id = preset.id;
     chip.setAttribute('role', 'listitem');
     if (preset.id === activePresetId) chip.classList.add('active');
-    chip.title = `${preset.name}：${sequenceLabel(preset.steps)} · ${describePreset(preset)}`;
+    const hotkeyText = preset.hotkey ? ` · 快捷键 ${preset.hotkey.label}` : '';
+    chip.title = `${preset.name}：${sequenceLabel(preset.steps)} · ${describePreset(preset)}${hotkeyText}`;
 
     const apply = document.createElement('button');
     apply.type = 'button';
@@ -311,6 +325,39 @@ function renderPresetChips() {
       `套用预设 ${preset.name}（${sequenceLabel(preset.steps)}，${describePreset(preset)}）`
     );
 
+    const hotkeyRecording = Boolean(
+      recording &&
+      recording.type === 'presetHotkey' &&
+      recording.scope === 'chip' &&
+      recording.presetId === preset.id
+    );
+    const hotkeyBtn = document.createElement('button');
+    hotkeyBtn.type = 'button';
+    hotkeyBtn.className = 'preset-chip-hotkey';
+    hotkeyBtn.dataset.action = 'hotkey';
+    hotkeyBtn.dataset.recording = String(hotkeyRecording);
+    if (hotkeyRecording) {
+      const hint = document.createElement('span');
+      hint.className = 'edit-hint';
+      const dot = document.createElement('span');
+      dot.className = 'rec-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      hint.append(dot, document.createTextNode('按键…'));
+      hotkeyBtn.append(hint);
+      hotkeyBtn.title = `正在录制预设「${preset.name}」的快捷键（Esc 取消，Backspace 清除）`;
+      hotkeyBtn.setAttribute('aria-label', `正在录制预设 ${preset.name} 的快捷键，按 Esc 取消`);
+    } else if (preset.hotkey) {
+      const kbd = document.createElement('kbd');
+      kbd.textContent = preset.hotkey.label;
+      hotkeyBtn.append(kbd);
+      hotkeyBtn.title = `快捷键 ${preset.hotkey.label}：按一次启动 / 暂停，点击重新录制（Backspace 清除）`;
+      hotkeyBtn.setAttribute('aria-label', `预设 ${preset.name} 快捷键 ${preset.hotkey.label}，点击重新录制`);
+    } else {
+      hotkeyBtn.innerHTML = HOTKEY_ICON;
+      hotkeyBtn.title = `为预设「${preset.name}」设置快捷键`;
+      hotkeyBtn.setAttribute('aria-label', `为预设 ${preset.name} 设置快捷键`);
+    }
+
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'preset-chip-del';
@@ -319,7 +366,7 @@ function renderPresetChips() {
     del.setAttribute('aria-label', `删除预设 ${preset.name}`);
     del.innerHTML = REMOVE_ICON;
 
-    chip.append(apply, del);
+    chip.append(apply, hotkeyBtn, del);
     fragment.append(chip);
   });
 
@@ -356,6 +403,128 @@ function renderPresetBar() {
   }
 }
 
+/**
+ * 保存表单当前名称若匹配已有预设，且用户尚未改动快捷键（未重新录制、未清除），
+ * 则返回该预设现有的快捷键，用于在表单里“沿用”展示；否则返回 null。
+ */
+function formInheritedHotkey() {
+  if (presetFormHotkey || presetFormHotkeyCleared) return null;
+  const existing = findPresetByName(savedPresets, els.presetNameInput.value);
+  return existing && existing.hotkey ? existing.hotkey : null;
+}
+
+/** 保存表单里的预设快捷键按钮：未设置 / 已设置（或沿用已有预设）/ 录制中三种展示。 */
+function renderPresetFormHotkey() {
+  if (!els.presetHotkeyBtn || !els.presetHotkeyContent) return;
+  const recordingFormHotkey = Boolean(
+    recording && recording.type === 'presetHotkey' && recording.scope === 'form'
+  );
+  const inherited = formInheritedHotkey();
+  const shownHotkey = presetFormHotkey || inherited;
+  els.presetHotkeyBtn.dataset.recording = String(recordingFormHotkey);
+  els.presetHotkeyBtn.classList.toggle('has-key', Boolean(shownHotkey));
+  els.presetHotkeyContent.replaceChildren();
+
+  if (recordingFormHotkey) {
+    const hint = document.createElement('span');
+    hint.className = 'edit-hint';
+    const dot = document.createElement('span');
+    dot.className = 'rec-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    hint.append(dot, document.createTextNode('请按键…'));
+    els.presetHotkeyContent.append(hint);
+    els.presetHotkeyBtn.title = '按下预设快捷键（Esc 取消，Backspace 清除）';
+    els.presetHotkeyBtn.setAttribute('aria-label', '正在录制预设快捷键，按 Esc 取消');
+  } else if (presetFormHotkey) {
+    els.presetHotkeyContent.append(buildKeycaps(presetFormHotkey.label));
+    els.presetHotkeyBtn.title = `预设快捷键：${presetFormHotkey.label}（点击重新录制，Backspace 清除）`;
+    els.presetHotkeyBtn.setAttribute('aria-label', `预设快捷键 ${presetFormHotkey.label}，点击重新录制`);
+  } else if (inherited) {
+    els.presetHotkeyContent.append(buildKeycaps(inherited.label));
+    els.presetHotkeyBtn.title = `沿用该预设的快捷键：${inherited.label}（点击重新录制，Backspace 清除）`;
+    els.presetHotkeyBtn.setAttribute('aria-label', `沿用预设快捷键 ${inherited.label}，点击重新录制`);
+  } else {
+    const placeholder = document.createElement('span');
+    placeholder.className = 'hotkey-placeholder';
+    placeholder.textContent = '快捷键';
+    els.presetHotkeyContent.append(placeholder);
+    els.presetHotkeyBtn.title = '为这个预设设置快捷键（可选，例如 K；按下即可启动 / 暂停该预设）';
+    els.presetHotkeyBtn.setAttribute('aria-label', '设置预设快捷键（可选）');
+  }
+}
+
+/** 在序列中查找与任意预设快捷键相同的目标按键；没有冲突返回 null。 */
+function findStepHotkeyConflict(steps) {
+  if (!Array.isArray(steps)) return null;
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (!step || !step.key) continue;
+    const preset = findPresetByHotkey(savedPresets, step.key);
+    if (preset) return { index, key: step.key, preset };
+  }
+  return null;
+}
+
+function startFormHotkeyRecording() {
+  if (presetBarMode !== 'save' || initializing || els.controls.disabled) return;
+  if (recording && recording.type === 'presetHotkey' && recording.scope === 'form') {
+    recording = null;
+    renderPresetFormHotkey();
+    return;
+  }
+  blurActiveElement();
+  hideBanner();
+  clearInvalidFields();
+  if (recording) {
+    recording = null;
+    renderSteps();
+    renderToggleKey();
+  }
+  recording = { type: 'presetHotkey', scope: 'form' };
+  renderPresetFormHotkey();
+}
+
+function toggleChipHotkeyRecording(id) {
+  const preset = findPresetById(savedPresets, id);
+  if (!preset) return;
+  if (recording && recording.type === 'presetHotkey' && recording.scope === 'chip' && recording.presetId === id) {
+    cancelRecording();
+    return;
+  }
+  blurActiveElement();
+  hideBanner();
+  clearInvalidFields();
+  recording = { type: 'presetHotkey', scope: 'chip', presetId: id };
+  renderSteps();
+  renderToggleKey();
+  renderPresetBar();
+}
+
+async function clearPresetHotkeyForChip(id) {
+  const preset = findPresetById(savedPresets, id);
+  if (!preset) {
+    cancelRecording();
+    return;
+  }
+  const result = setPresetHotkey(savedPresets, id, null, { now: Date.now(), toggleKey: config.toggleKey });
+  if (!result.ok) {
+    showBanner('error', result.error || '清除快捷键失败，请重试。');
+    cancelRecording();
+    return;
+  }
+  savedPresets = result.list;
+  recording = null;
+  hideBanner();
+  renderPresetBar();
+  try {
+    await persistPresets();
+  } catch (err) {
+    showBanner('error', `预设写入本地存储失败：${err && err.message ? err.message : '请重试'}`);
+    return;
+  }
+  showBanner('info', `已清除预设「${preset.name}」的快捷键`, { autoHide: 3500 });
+}
+
 function suggestPresetName() {
   const active = findMatchingPreset(savedPresets, config);
   if (active) return active.name;
@@ -365,6 +534,12 @@ function suggestPresetName() {
 /** 退出保存 / 删除确认状态，回到预设列表（不主动处理焦点）。 */
 function resetPresetBarMode() {
   if (presetBarMode === 'list') return;
+  if (presetBarMode === 'save') {
+    presetFormHotkey = null;
+    presetFormHotkeyCleared = false;
+    if (recording && recording.type === 'presetHotkey' && recording.scope === 'form') recording = null;
+    renderPresetFormHotkey();
+  }
   presetBarMode = 'list';
   pendingDeleteId = null;
   renderPresetBar();
@@ -388,10 +563,15 @@ function openPresetSaveForm() {
   clearInvalidFields();
   presetBarMode = 'save';
   pendingDeleteId = null;
+  presetFormHotkey = null;
+  presetFormHotkeyCleared = false;
   els.presetForm.classList.remove('invalid');
   els.presetNameInput.removeAttribute('aria-invalid');
-  renderPresetBar();
+  els.presetHotkeyBtn.classList.remove('invalid');
+  els.presetHotkeyBtn.removeAttribute('aria-invalid');
   els.presetNameInput.value = suggestPresetName();
+  renderPresetFormHotkey();
+  renderPresetBar();
   els.presetNameInput.focus();
   els.presetNameInput.select();
 }
@@ -399,8 +579,14 @@ function openPresetSaveForm() {
 function closePresetForm({ focusSave = false } = {}) {
   if (presetBarMode !== 'save') return;
   presetBarMode = 'list';
+  presetFormHotkey = null;
+  presetFormHotkeyCleared = false;
+  if (recording && recording.type === 'presetHotkey' && recording.scope === 'form') recording = null;
   els.presetForm.classList.remove('invalid');
   els.presetNameInput.removeAttribute('aria-invalid');
+  els.presetHotkeyBtn.classList.remove('invalid');
+  els.presetHotkeyBtn.removeAttribute('aria-invalid');
+  renderPresetFormHotkey();
   renderPresetBar();
   if (focusSave) els.savePresetBtn.focus();
 }
@@ -441,8 +627,19 @@ async function onPresetFormSubmit(event) {
     return;
   }
 
-  const result = savePreset(savedPresets, nameCheck.name, validation.config, { now: Date.now() });
+  const hotkeyOption = presetFormHotkey || (presetFormHotkeyCleared ? null : undefined);
+  const result = savePreset(savedPresets, nameCheck.name, validation.config, {
+    now: Date.now(),
+    hotkey: hotkeyOption,
+    toggleKey: validation.config.toggleKey,
+  });
   if (!result.ok) {
+    if (result.field === 'hotkey') {
+      els.presetHotkeyBtn.classList.add('invalid');
+      els.presetHotkeyBtn.setAttribute('aria-invalid', 'true');
+      showBanner('error', result.error || '快捷键不可用，请重新录制。');
+      return;
+    }
     els.presetForm.classList.add('invalid');
     els.presetNameInput.setAttribute('aria-invalid', 'true');
     showBanner('error', result.error || '保存预设失败，请重试。');
@@ -452,8 +649,13 @@ async function onPresetFormSubmit(event) {
 
   savedPresets = result.list;
   presetBarMode = 'list';
+  presetFormHotkey = null;
+  presetFormHotkeyCleared = false;
   els.presetForm.classList.remove('invalid');
   els.presetNameInput.removeAttribute('aria-invalid');
+  els.presetHotkeyBtn.classList.remove('invalid');
+  els.presetHotkeyBtn.removeAttribute('aria-invalid');
+  renderPresetFormHotkey();
   renderPresetBar();
 
   try {
@@ -464,9 +666,10 @@ async function onPresetFormSubmit(event) {
   }
 
   const preset = result.preset;
+  const hotkeySuffix = preset.hotkey ? `（快捷键 ${preset.hotkey.label}）` : '';
   showBanner(
     'success',
-    result.replaced ? `已更新预设「${preset.name}」` : `已保存预设「${preset.name}」`,
+    result.replaced ? `已更新预设「${preset.name}」${hotkeySuffix}` : `已保存预设「${preset.name}」${hotkeySuffix}`,
     { autoHide: 4000 }
   );
 }
@@ -488,6 +691,15 @@ function applySavedPreset(id) {
     showBanner(
       'error',
       `预设「${preset.name}」无法套用：${firstValidationError(validation.errors) || '配置无效'}`
+    );
+    return;
+  }
+
+  const hotkeyConflict = findStepHotkeyConflict(validation.config.steps);
+  if (hotkeyConflict) {
+    showBanner(
+      'error',
+      `预设「${preset.name}」中的「${hotkeyConflict.key.label}」已是预设「${hotkeyConflict.preset.name}」的快捷键，无法套用；请先修改该预设的快捷键。`
     );
     return;
   }
@@ -567,6 +779,10 @@ function onPresetNameInput() {
   els.presetForm.classList.remove('invalid');
   els.presetNameInput.removeAttribute('aria-invalid');
   hideBanner();
+  // 名称变化可能匹配到另一个已有预设：同步刷新表单里“沿用”的快捷键展示。
+  if (presetBarMode === 'save' && !(recording && recording.type === 'presetHotkey')) {
+    renderPresetFormHotkey();
+  }
 }
 
 function onPresetChipsClick(event) {
@@ -578,6 +794,7 @@ function onPresetChipsClick(event) {
   if (!id) return;
 
   if (button.dataset.action === 'apply') applySavedPreset(id);
+  else if (button.dataset.action === 'hotkey') toggleChipHotkeyRecording(id);
   else if (button.dataset.action === 'delete') askDeletePreset(id);
 }
 
@@ -886,13 +1103,20 @@ function clearInvalidFields() {
   els.repeatInput.removeAttribute('aria-invalid');
   els.toggleKeyBtn.classList.remove('invalid');
   els.toggleKeyBtn.removeAttribute('aria-invalid');
+  els.presetHotkeyBtn.classList.remove('invalid');
+  els.presetHotkeyBtn.removeAttribute('aria-invalid');
 }
 
 function cancelRecording() {
   if (!recording) return;
+  const wasPresetHotkey = recording.type === 'presetHotkey';
   recording = null;
   renderSteps();
   renderToggleKey();
+  if (wasPresetHotkey) {
+    renderPresetFormHotkey();
+    renderPresetBar();
+  }
 }
 
 function removeStep(index) {
@@ -918,6 +1142,16 @@ function applyRecordedKey(key) {
     showBanner(
       'error',
       `「${key.label}」已是暂停 / 继续键，请换一个按键，或先点击底部暂停 / 继续键修改。`
+    );
+    return;
+  }
+
+  // 目标按键也不能与任何预设快捷键相同，否则模拟按键会误触发预设启动 / 暂停 / 切换。
+  const hotkeyPreset = findPresetByHotkey(savedPresets, key);
+  if (hotkeyPreset) {
+    showBanner(
+      'error',
+      `「${key.label}」已是预设「${hotkeyPreset.name}」的快捷键，请换一个按键，或先修改该预设的快捷键。`
     );
     return;
   }
@@ -963,6 +1197,17 @@ function applyRecordedToggleKey(nextKey) {
     return;
   }
 
+  const hotkeyPreset = findPresetByHotkey(savedPresets, toggleKey);
+  if (hotkeyPreset) {
+    renderSteps();
+    renderToggleKey();
+    showBanner(
+      'error',
+      `无法将「${toggleKey.label}」设为暂停 / 继续键：它已是预设「${hotkeyPreset.name}」的快捷键，请先修改该预设的快捷键。`
+    );
+    return;
+  }
+
   config.toggleKey = toggleKey;
   hideBanner();
   clearInvalidFields();
@@ -1004,6 +1249,9 @@ function applyLock() {
   if (locked && recording) {
     recording = null;
     renderSteps();
+    renderToggleKey();
+    renderPresetFormHotkey();
+    if (presetBarMode === 'list') renderPresetBar();
   }
   renderToggleKey();
   if (locked && presetBarMode !== 'list') {
@@ -1124,7 +1372,9 @@ function renderLive() {
 
   const paused = Boolean(runtime.paused);
   els.livePanel.dataset.paused = String(paused);
-  els.liveTitle.textContent = paused ? '已暂停' : '正在循环';
+  const presetTag = runtime.presetName ? ` · 预设「${runtime.presetName}」` : '';
+  els.liveTitle.textContent = (paused ? '已暂停' : '正在循环') + presetTag;
+  els.liveTitle.title = runtime.presetName ? `预设快捷键启动：${runtime.presetName}` : '';
   if (runtime.keyLabel) els.liveKey.textContent = runtime.keyLabel;
 
   const startedAt = Number(runtime.startedAt) || Date.now();
@@ -1163,6 +1413,9 @@ function presentResult(result) {
     case 'error':
     case 'detached':
       showBanner('error', result.error || '循环意外中断，请重试。');
+      break;
+    case 'switch':
+      // 通过预设快捷键切换到另一个预设时静默切换，不显示“已停止”提示。
       break;
     case 'user':
     default:
@@ -1297,6 +1550,14 @@ function onPresetClick(event) {
     showBanner('error', `「${key.label}」已是暂停 / 继续键，请先更换暂停 / 继续键再添加。`);
     return;
   }
+  const hotkeyPreset = findPresetByHotkey(savedPresets, key);
+  if (hotkeyPreset) {
+    showBanner(
+      'error',
+      `「${key.label}」已是预设「${hotkeyPreset.name}」的快捷键，请先修改该预设的快捷键再添加。`
+    );
+    return;
+  }
   resetPresetBarMode();
   if (config.steps.length >= LIMITS.stepCount.max) {
     showBanner('error', `最多支持 ${LIMITS.stepCount.max} 个按键，请先删除一个再添加。`);
@@ -1318,6 +1579,109 @@ function onPresetClick(event) {
   saveConfig();
 }
 
+/** 录制预设快捷键时的键盘处理：Esc 取消，Backspace / Delete 清除，其余按键设置快捷键。 */
+function handlePresetHotkeyRecording(event) {
+  const rec = recording;
+  if (!rec) return;
+
+  if (event.key === 'Escape') {
+    cancelRecording();
+    return;
+  }
+
+  if (event.key === 'Backspace' || event.key === 'Delete') {
+    if (rec.scope === 'form') {
+      recording = null;
+      presetFormHotkey = null;
+      presetFormHotkeyCleared = true;
+      hideBanner();
+      renderPresetFormHotkey();
+    } else {
+      clearPresetHotkeyForChip(rec.presetId);
+    }
+    return;
+  }
+
+  if (isModifierOnlyKey(event.key)) return;
+
+  const key = keyFromKeyboardEvent(event);
+  if (!key) {
+    showBanner('error', '这个按键不能作为预设快捷键，请换一个（Esc 取消）。');
+    return;
+  }
+
+  if (rec.scope === 'form') {
+    const existing = findPresetByName(savedPresets, els.presetNameInput.value);
+    const conflict = findHotkeyConflict(savedPresets, key, {
+      excludePresetId: existing ? existing.id : null,
+      steps: config.steps,
+      toggleKey: config.toggleKey,
+    });
+    const message = describeHotkeyConflict(conflict, key, { ownStepsLabel: '当前序列' });
+    if (message) {
+      showBanner('error', message);
+      return;
+    }
+    recording = null;
+    presetFormHotkey = key;
+    presetFormHotkeyCleared = false;
+    hideBanner();
+    els.presetHotkeyBtn.classList.remove('invalid');
+    els.presetHotkeyBtn.removeAttribute('aria-invalid');
+    renderPresetFormHotkey();
+    return;
+  }
+
+  const preset = findPresetById(savedPresets, rec.presetId);
+  if (!preset) {
+    cancelRecording();
+    return;
+  }
+  const result = setPresetHotkey(savedPresets, preset.id, key, { now: Date.now(), toggleKey: config.toggleKey });
+  if (!result.ok) {
+    showBanner('error', result.error || '这个按键不能作为预设快捷键，请换一个。');
+    return;
+  }
+  savedPresets = result.list;
+  recording = null;
+  hideBanner();
+  renderPresetBar();
+  persistPresets()
+    .then(() => {
+      showBanner('success', `预设「${preset.name}」快捷键已设为「${key.label}」`, { autoHide: 3500 });
+    })
+    .catch((err) => {
+      showBanner('error', `预设写入本地存储失败：${err && err.message ? err.message : '请重试'}`);
+    });
+}
+
+function isEditableTarget(target) {
+  if (!(target instanceof Element)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+async function triggerPresetHotkeyFromPopup(presetId) {
+  if (initializing || busyMode !== null) return;
+  hideBanner();
+  try {
+    // 弹窗内触发时由弹窗明确告诉后台目标标签页，避免后台在弹窗 / 其他窗口间猜错。
+    const tab = await getActiveTab();
+    if (!tab || !Number.isInteger(tab.id)) {
+      showBanner('error', '找不到当前标签页，请切换到普通网页后重试。');
+      return;
+    }
+    const res = await sendMessage({ type: 'PRESET_HOTKEY', presetId, tabId: tab.id });
+    if (!res || !res.ok) {
+      showBanner('error', (res && res.error) || '启动失败，请重试。');
+      return;
+    }
+    if (res.state) applyRuntime(res.state);
+  } catch (err) {
+    showBanner('error', err && err.message ? err.message : '启动失败，请重试。');
+  }
+}
+
 function onWindowKeyDown(event) {
   if (recording) {
     // 录制期间独占键盘输入，避免空格 / 回车 / Tab 等触发弹窗控件行为。
@@ -1325,6 +1689,11 @@ function onWindowKeyDown(event) {
     event.stopImmediatePropagation();
 
     if (event.repeat) return;
+
+    if (recording.type === 'presetHotkey') {
+      handlePresetHotkeyRecording(event);
+      return;
+    }
 
     if (event.key === 'Escape') {
       cancelRecording();
@@ -1383,6 +1752,18 @@ function onWindowKeyDown(event) {
       // 忽略关闭瞬间的连接异常。
     }
     window.close();
+    return;
+  }
+
+  // 预设快捷键：弹窗处于列表态且焦点不在输入框时，按下即可启动 / 暂停 / 切换对应预设。
+  if (presetBarMode === 'list' && busyMode === null && !isEditableTarget(event.target)) {
+    const preset = savedPresets.find((item) => item.hotkey && keyMatchesEvent(item.hotkey, event));
+    if (preset) {
+      event.preventDefault();
+      event.stopPropagation();
+      triggerPresetHotkeyFromPopup(preset.id);
+      return;
+    }
   }
 }
 
@@ -1587,6 +1968,7 @@ async function handleStart() {
       throw new Error('找不到当前标签页，请切换到普通网页后重试。');
     }
 
+    // 手动点击“开始循环”按普通任务处理；只有按下预设快捷键启动时才附带预设信息。
     const res = await sendMessage({ type: 'START', tabId: tab.id, config });
     if (!res || !res.ok) {
       busyMode = null;
@@ -1690,6 +2072,7 @@ function bindEvents() {
   els.savePresetBtn.addEventListener('click', openPresetSaveForm);
   els.presetChips.addEventListener('click', onPresetChipsClick);
   els.presetForm.addEventListener('submit', onPresetFormSubmit);
+  els.presetHotkeyBtn.addEventListener('click', startFormHotkeyRecording);
   els.presetCancelBtn.addEventListener('click', () => closePresetForm({ focusSave: true }));
   els.presetConfirmBtn.addEventListener('click', confirmDeletePreset);
   els.presetCancelDeleteBtn.addEventListener('click', () => cancelPresetInputs({ focusSave: true }));
@@ -1726,6 +2109,7 @@ async function init() {
   await loadPresets();
   renderSteps();
   renderRepeat();
+  renderPresetFormHotkey();
   renderPresetBar();
   applyLock();
   renderStatus();

@@ -18,6 +18,10 @@ class FakeKeyboardEvent extends Event {
     this.shiftKey = Boolean(init.shiftKey);
     this.altKey = Boolean(init.altKey);
     this.metaKey = Boolean(init.metaKey);
+    this.stoppedImmediate = false;
+    this.stopImmediatePropagation = () => {
+      this.stoppedImmediate = true;
+    };
     Object.defineProperty(this, 'isTrusted', { value: init.isTrusted !== false });
   }
 }
@@ -34,11 +38,25 @@ function toggleKeyOf(raw) {
   return { code: 'Escape', key: 'Escape', keyCode: 27, location: 0, modifiers: mods(), ...raw };
 }
 
-function createHarness({ storedConfig, withStorage = true } = {}) {
+function hotkeyOf(raw) {
+  return {
+    label: raw.label || raw.key,
+    code: raw.code,
+    key: raw.key,
+    keyCode: raw.keyCode || 0,
+    location: 0,
+    text: raw.text || '',
+    modifiers: mods(raw.modifiers),
+  };
+}
+
+function createHarness({ storedConfig, storedPresets, withStorage = true } = {}) {
   const calls = [];
   const added = [];
   const storageListeners = [];
-  let stored = storedConfig ? { config: storedConfig } : {};
+  let stored = {};
+  if (storedConfig) stored.config = storedConfig;
+  if (storedPresets) stored.presets = storedPresets;
   const fakeWindow = {
     addEventListener(type, listener, options) {
       added.push({ type, listener, options });
@@ -83,7 +101,15 @@ function createHarness({ storedConfig, withStorage = true } = {}) {
     }
   };
 
-  return { calls, added, fakeWindow, setStoredConfig, context };
+  const setStoredPresets = (presets, areaName = 'local') => {
+    const oldValue = stored.presets;
+    stored = { ...stored, presets };
+    for (const fn of storageListeners) {
+      fn({ presets: { oldValue, newValue: presets } }, areaName);
+    }
+  };
+
+  return { calls, added, fakeWindow, setStoredConfig, setStoredPresets, context };
 }
 
 test('content.js 注册一个捕获阶段的 keydown 监听', () => {
@@ -210,4 +236,112 @@ test('chrome.runtime.sendMessage 抛错时不会向外传播', () => {
   vm.runInContext(SOURCE, context, { filename: 'content.js' });
   const listener = added[0].listener;
   assert.doesNotThrow(() => listener(new FakeKeyboardEvent('keydown', { key: 'Escape', code: 'Escape' })));
+});
+
+test('预设快捷键 K：真实 K 触发 PRESET_HOTKEY（携带 presetId），并拦截按键不传给网页', () => {
+  const presets = [
+    { id: 'p_a', name: '预设 A', hotkey: hotkeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K', text: 'k' }) },
+    { id: 'p_b', name: '预设 B', hotkey: null },
+  ];
+  const { calls, fakeWindow } = createHarness({ storedPresets: presets });
+
+  const event = new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' });
+  fakeWindow.dispatch(event);
+  assert.equal(event.defaultPrevented, true, '命中预设快捷键时应 preventDefault');
+  assert.equal(event.stoppedImmediate, true, '命中预设快捷键时应 stopImmediatePropagation，避免网页收到按键');
+  assert.deepEqual(calls.map((c) => ({ ...c })), [{ type: 'PRESET_HOTKEY', presetId: 'p_a' }]);
+});
+
+test('预设快捷键：无快捷键的预设、其他按键、合成按键、repeat 与错误修饰键均不触发', () => {
+  const presets = [
+    { id: 'p_a', name: '预设 A', hotkey: hotkeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K' }) },
+  ];
+  const { calls, fakeWindow } = createHarness({ storedPresets: presets });
+
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'j', code: 'KeyJ' }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK', isTrusted: false }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK', repeat: true }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'K', code: 'KeyK', shiftKey: true }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'K', code: 'KeyK', ctrlKey: true }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keyup', { key: 'k', code: 'KeyK' }));
+  assert.deepEqual(calls, []);
+
+  // 存储中的无效预设（缺少 id / hotkey 无效）被忽略，不影响其他预设
+  const mixed = createHarness({
+    storedPresets: [
+      null,
+      { id: '', hotkey: hotkeyOf({ code: 'KeyJ', key: 'j', keyCode: 74 }) },
+      { id: 'p_bad', hotkey: { key: '', code: '' } },
+      { id: 'p_ok', hotkey: hotkeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K' }) },
+    ],
+  });
+  mixed.fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'j', code: 'KeyJ' }));
+  assert.deepEqual(mixed.calls, []);
+  mixed.fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' }));
+  assert.deepEqual(mixed.calls.map((c) => ({ ...c })), [{ type: 'PRESET_HOTKEY', presetId: 'p_ok' }]);
+});
+
+test('组合键预设快捷键 Ctrl + Shift + K：修饰键需完全一致，主键按 code 匹配', () => {
+  const presets = [
+    {
+      id: 'p_combo',
+      name: '组合键预设',
+      hotkey: hotkeyOf({
+        code: 'KeyK',
+        key: 'K',
+        keyCode: 75,
+        label: 'Ctrl + Shift + K',
+        modifiers: { ctrl: true, shift: true },
+      }),
+    },
+  ];
+  const { calls, fakeWindow } = createHarness({ storedPresets: presets });
+
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'K', code: 'KeyK', shiftKey: true }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'K', code: 'KeyK', ctrlKey: true, shiftKey: true, altKey: true }));
+  assert.deepEqual(calls, []);
+
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true }));
+  assert.deepEqual(calls.map((c) => ({ ...c })), [{ type: 'PRESET_HOTKEY', presetId: 'p_combo' }]);
+});
+
+test('storage.onChanged 更新预设快捷键后立即生效，无需刷新页面；暂停键与预设快捷键同键位时暂停键优先', () => {
+  const { calls, fakeWindow, setStoredPresets } = createHarness({
+    storedPresets: [{ id: 'p_a', name: '预设 A', hotkey: hotkeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K' }) }],
+  });
+
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' }));
+  assert.deepEqual(calls.map((c) => ({ ...c })), [{ type: 'PRESET_HOTKEY', presetId: 'p_a' }]);
+
+  // 改为 J 并新增第二个预设 B
+  setStoredPresets([
+    { id: 'p_a', name: '预设 A', hotkey: hotkeyOf({ code: 'KeyJ', key: 'j', keyCode: 74, label: 'J' }) },
+    { id: 'p_b', name: '预设 B', hotkey: hotkeyOf({ code: 'KeyL', key: 'l', keyCode: 76, label: 'L' }) },
+  ]);
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' }));
+  assert.equal(calls.length, 1, '旧快捷键 K 立即失效');
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'j', code: 'KeyJ' }));
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'l', code: 'KeyL' }));
+  assert.deepEqual(calls.slice(1).map((c) => ({ ...c })), [
+    { type: 'PRESET_HOTKEY', presetId: 'p_a' },
+    { type: 'PRESET_HOTKEY', presetId: 'p_b' },
+  ]);
+
+  // 非 local 区域的 presets 变化被忽略：快捷键仍为 J / L，按 J 仍触发预设 A
+  setStoredPresets([], 'sync');
+  fakeWindow.dispatch(new FakeKeyboardEvent('keydown', { key: 'j', code: 'KeyJ' }));
+  assert.equal(calls.length, 4, '非 local 变化不影响当前快捷键');
+  assert.deepEqual(calls[3] && { ...calls[3] }, { type: 'PRESET_HOTKEY', presetId: 'p_a' });
+
+  // 暂停 / 继续键与预设快捷键同键位：暂停键优先
+  const conflict = createHarness({
+    storedConfig: { toggleKey: toggleKeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K' }) },
+    storedPresets: [{ id: 'p_a', name: '预设 A', hotkey: hotkeyOf({ code: 'KeyK', key: 'k', keyCode: 75, label: 'K' }) }],
+  });
+  const ev = new FakeKeyboardEvent('keydown', { key: 'k', code: 'KeyK' });
+  conflict.fakeWindow.dispatch(ev);
+  assert.deepEqual(conflict.calls.map((c) => ({ ...c })), [{ type: 'TOGGLE_PAUSE' }]);
+  assert.equal(ev.defaultPrevented, false, '暂停键不拦截按键，保持原有行为');
 });

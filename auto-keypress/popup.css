@@ -859,6 +859,70 @@ input[type="number"]::-webkit-inner-spin-button {
   color: var(--primary-strong);
 }
 
+/* 预设快捷键徽标：未设置时显示键盘图标，已设置时显示键帽，点击进入录制 */
+.preset-chip-hotkey {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex-shrink: 0;
+  min-width: 21px;
+  padding: 0 4px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.preset-chip-hotkey:hover {
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+}
+
+.preset-chip-hotkey kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  max-width: 56px;
+  height: 16px;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--keycap);
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.preset-chip.active .preset-chip-hotkey {
+  border-left-color: var(--primary-border);
+}
+
+.preset-chip-hotkey[data-recording="true"] {
+  padding: 0 6px;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+}
+
+.preset-chip-hotkey .edit-hint {
+  gap: 4px;
+  font-size: 10px;
+}
+
+.preset-chip-hotkey .rec-dot {
+  width: 6px;
+  height: 6px;
+}
+
 .preset-chip-del {
   display: inline-flex;
   align-items: center;
@@ -879,8 +943,10 @@ input[type="number"]::-webkit-inner-spin-button {
 }
 
 .preset-chip-apply:focus-visible,
+.preset-chip-hotkey:focus-visible,
 .preset-chip-del:focus-visible,
 .preset-save:focus-visible,
+.preset-hotkey:focus-visible,
 .preset-ok:focus-visible,
 .preset-cancel:focus-visible,
 .preset-danger:focus-visible {
@@ -947,6 +1013,93 @@ input[type="number"]::-webkit-inner-spin-button {
 .preset-form.invalid input {
   border-color: var(--danger);
   background: var(--danger-soft);
+}
+
+/* 保存表单里的预设快捷键按钮：未设置（虚线）/ 已录制（实线键帽）/ 录制中 */
+.preset-hotkey {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  max-width: 98px;
+  height: 30px;
+  padding: 0 7px;
+  overflow: hidden;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.preset-hotkey:hover {
+  border-style: solid;
+  border-color: var(--primary-border);
+  color: var(--primary-strong);
+}
+
+.preset-hotkey.has-key {
+  border-style: solid;
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+}
+
+.preset-hotkey[data-recording="true"] {
+  border-style: solid;
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  box-shadow: var(--focus-ring);
+}
+
+.preset-hotkey.invalid {
+  border-style: solid;
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.preset-hotkey-content {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.preset-hotkey .keycaps {
+  gap: 2px;
+}
+
+.preset-hotkey .keycaps kbd {
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.preset-hotkey .keycaps .plus {
+  font-size: 8px;
+}
+
+.preset-hotkey .edit-hint {
+  gap: 4px;
+  font-size: 10.5px;
+}
+
+.preset-hotkey .rec-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.hotkey-placeholder {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1px;
 }
 
 .preset-ok,

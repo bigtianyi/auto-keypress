@@ -12,11 +12,18 @@
  * 该键默认 Esc，可在弹窗底部自定义（如 F8、Ctrl+Shift+K），由 content.js 按存储中的
  * config.toggleKey 监听并发送 TOGGLE_PAUSE。弹窗中的“停止”按钮（或 STOP 消息）才会真正结束并断开调试器。
  *
+ * 预设快捷键语义：每个预设可设置一个快捷键（如 K、J）。按下快捷键：
+ *  - 该预设未运行：在当前标签页启动它；若正在运行其他预设 / 自定义配置，先停止再切换；
+ *  - 该预设正在运行：暂停；已暂停：继续（与暂停 / 继续键的切换语义一致）。
+ * content.js 匹配到预设快捷键后发送 PRESET_HOTKEY（携带 presetId），后台读取
+ * chrome.storage.local 中的 presets 校验后执行；同一时间只允许一个会话，切换通过队列串行化。
+ *
  * 依赖最低 Chrome 118：活跃的调试器会话会保持 Service Worker 存活。
  */
 
-import { buildDispatchEvents, getReloadShortcut } from './keymap.js';
-import { validateConfig, firstValidationError, sequenceLabel } from './config.js';
+import { buildDispatchEvents, getReloadShortcut, keyBindingsEqual } from './keymap.js';
+import { validateConfig, firstValidationError, sequenceLabel, sanitizeConfig } from './config.js';
+import { sanitizePresetList, findPresetById, presetConfig } from './presets.js';
 
 const DEBUGGER_VERSION = '1.3';
 
@@ -26,6 +33,8 @@ let session = null;
 let lastResult = null;
 /** 正在连接调试器的启动上下文，可在连接完成前被 Esc / 停止请求取消。 */
 let activeStart = null;
+/** 预设快捷键消息串行队列：避免快速连按导致停止 / 启动交错。 */
+let hotkeyQueue = Promise.resolve();
 
 function errorText(err) {
   return String(err && err.message ? err.message : err || '');
@@ -94,6 +103,8 @@ function snapshot() {
     gapMs: step ? step.gapMs : null,
     repeatCount: s ? s.config.repeatCount : null,
     toggleKeyLabel: s && s.config.toggleKey ? s.config.toggleKey.label : null,
+    presetId: s ? s.presetId : null,
+    presetName: s ? s.presetName : null,
     count: s ? s.count : 0,
     cycles: s ? s.cycles : 0,
     startedAt: s ? s.startedAt : null,
@@ -144,9 +155,11 @@ function recordFailure(config, message) {
 /**
  * @param {false | 'running' | 'paused'} state
  * @param {string} [toggleLabel] 当前暂停 / 继续键的展示名（如 Esc、F8）。
+ * @param {string|null} [presetName] 通过预设运行时显示预设名。
  */
-async function updateBadge(state, toggleLabel = 'Esc') {
+async function updateBadge(state, toggleLabel = 'Esc', presetName = null) {
   const keyLabel = toggleLabel || 'Esc';
+  const presetTag = presetName ? `预设「${presetName}」· ` : '';
   try {
     if (state === 'paused') {
       if (chrome.action.setBadgeBackgroundColor) {
@@ -156,7 +169,7 @@ async function updateBadge(state, toggleLabel = 'Esc') {
         await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
       }
       await chrome.action.setBadgeText({ text: 'II' });
-      await chrome.action.setTitle({ title: `按键连发器 · 已暂停（按 ${keyLabel} 继续）` });
+      await chrome.action.setTitle({ title: `按键连发器 · 已暂停（${presetTag}按 ${keyLabel} 继续）` });
     } else if (state === 'running') {
       if (chrome.action.setBadgeBackgroundColor) {
         await chrome.action.setBadgeBackgroundColor({ color: '#16A34A' });
@@ -165,7 +178,7 @@ async function updateBadge(state, toggleLabel = 'Esc') {
         await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
       }
       await chrome.action.setBadgeText({ text: 'ON' });
-      await chrome.action.setTitle({ title: `按键连发器 · 运行中（按 ${keyLabel} 暂停）` });
+      await chrome.action.setTitle({ title: `按键连发器 · 运行中（${presetTag}按 ${keyLabel} 暂停）` });
     } else {
       await chrome.action.setBadgeText({ text: '' });
       await chrome.action.setTitle({ title: '按键连发器' });
@@ -342,7 +355,7 @@ async function finalizeSession(s) {
   updateBadge(false);
 }
 
-async function startSession(rawTabId, rawConfig) {
+async function startSession(rawTabId, rawConfig, options = {}) {
   if (session || activeStart) {
     return { ok: false, error: '循环正在运行或启动中，请先停止当前任务。' };
   }
@@ -352,8 +365,16 @@ async function startSession(rawTabId, rawConfig) {
     return { ok: false, error: firstValidationError(validation.errors) || '参数无效。' };
   }
   const config = validation.config;
+  const presetId = options && typeof options.presetId === 'string' && options.presetId ? options.presetId : null;
+  const presetName = presetId && options && typeof options.presetName === 'string' && options.presetName
+    ? options.presetName
+    : null;
 
-  const startCtx = { canceled: false };
+  let resolveFinished;
+  const finished = new Promise((resolve) => {
+    resolveFinished = resolve;
+  });
+  const startCtx = { canceled: false, finished };
   activeStart = startCtx;
   lastResult = null;
 
@@ -400,6 +421,8 @@ async function startSession(rawTabId, rawConfig) {
     const s = {
       tabId,
       config,
+      presetId,
+      presetName,
       stepEvents,
       stepReloads,
       count: 0,
@@ -420,7 +443,7 @@ async function startSession(rawTabId, rawConfig) {
 
     session = s;
     activeStart = null;
-    updateBadge('running', config.toggleKey.label);
+    updateBadge('running', config.toggleKey.label, presetName);
     s.done = runSession(s);
     return { ok: true, state: snapshot() };
   } catch (err) {
@@ -436,6 +459,7 @@ async function startSession(rawTabId, rawConfig) {
     return { ok: false, error: message };
   } finally {
     if (activeStart === startCtx) activeStart = null;
+    resolveFinished();
   }
 }
 
@@ -446,7 +470,7 @@ function pauseSession() {
   s.paused = true;
   s.pausedAt = Date.now();
   if (s.wake) s.wake();
-  updateBadge('paused', s.config.toggleKey.label);
+  updateBadge('paused', s.config.toggleKey.label, s.presetName);
   return { ok: true, state: snapshot() };
 }
 
@@ -460,7 +484,7 @@ function resumeSession() {
     s.pausedAt = null;
   }
   if (s.wake) s.wake();
-  updateBadge('running', s.config.toggleKey.label);
+  updateBadge('running', s.config.toggleKey.label, s.presetName);
   return { ok: true, state: snapshot() };
 }
 
@@ -492,9 +516,81 @@ async function stopSession(reason) {
   return { ok: true, state: snapshot() };
 }
 
+/**
+ * 处理预设快捷键（content.js 或弹窗发送 PRESET_HOTKEY）：
+ *  - 同一预设正在运行 / 暂停：切换暂停 / 继续；
+ *  - 正在运行其他任务：先停止再切换到该预设；
+ *  - 空闲：在按键来源标签页（弹窗触发时由弹窗传入当前活动标签页 tabId，
+ *    缺省时取当前活动标签页）启动该预设。
+ */
+async function handlePresetHotkey(presetId, sender, requestedTabId) {
+  if (typeof presetId !== 'string' || !presetId) {
+    return { ok: true, ignored: true, state: snapshot() };
+  }
+
+  let stored = null;
+  try {
+    stored = await chrome.storage.local.get(['presets', 'config']);
+  } catch (_) {
+    stored = null;
+  }
+  const presets = sanitizePresetList(stored && stored.presets);
+  const preset = findPresetById(presets, presetId);
+  if (!preset || !preset.hotkey) {
+    return { ok: true, ignored: true, state: snapshot() };
+  }
+
+  const toggleKey = sanitizeConfig(stored && stored.config).toggleKey;
+  if (keyBindingsEqual(preset.hotkey, toggleKey)) {
+    return { ok: true, ignored: true, state: snapshot() };
+  }
+
+  const pc = presetConfig(preset);
+  if (!pc) {
+    return { ok: false, error: `预设「${preset.name}」的设置无效，无法启动。`, state: snapshot() };
+  }
+  const validation = validateConfig({ ...pc, toggleKey });
+  if (!validation.ok) {
+    return {
+      ok: false,
+      error: `预设「${preset.name}」无法启动：${firstValidationError(validation.errors) || '配置无效'}`,
+      state: snapshot(),
+    };
+  }
+
+  // 该预设正在运行 / 暂停：按快捷键切换暂停 / 继续。
+  if (session && session.presetId === preset.id) {
+    return togglePauseSession();
+  }
+
+  // 正在运行其他任务（或正在启动）：先停掉，再切换到当前预设。
+  if (activeStart) {
+    activeStart.canceled = true;
+    try {
+      await activeStart.finished;
+    } catch (_) {
+      // 启动已自行收尾。
+    }
+  }
+  if (session) {
+    await stopSession('switch');
+  }
+
+  const explicitTabId = Number.isInteger(requestedTabId) ? requestedTabId : null;
+  const senderTabId = sender && sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null;
+  const tabId = explicitTabId !== null ? explicitTabId : senderTabId;
+  return startSession(tabId, validation.config, { presetId: preset.id, presetName: preset.name });
+}
+
+function enqueuePresetHotkey(presetId, sender, tabId) {
+  const task = hotkeyQueue.then(() => handlePresetHotkey(presetId, sender, tabId));
+  hotkeyQueue = task.catch(() => {});
+  return task;
+}
+
 /* ------------------------------ 事件监听 ------------------------------ */
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const type = message && message.type;
 
   if (type === 'GET_STATE') {
@@ -503,9 +599,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (type === 'START') {
-    startSession(message.tabId, message.config)
+    startSession(message.tabId, message.config, {
+      presetId: message.presetId,
+      presetName: message.presetName,
+    })
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: describeAttachError(err) }));
+    return true;
+  }
+
+  if (type === 'PRESET_HOTKEY') {
+    enqueuePresetHotkey(message.presetId, sender, message.tabId)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: errorText(err), state: snapshot() }));
     return true;
   }
 

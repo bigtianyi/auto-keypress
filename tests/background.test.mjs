@@ -26,6 +26,7 @@ function createChromeMock() {
     scriptingCalls: [],
   };
   const state = { tabs: new Map([[1, { id: 1 }]]) };
+  const store = { presets: [], config: null };
   const fail = { attach: null, scripting: null };
   const hold = { attach: null };
 
@@ -34,6 +35,21 @@ function createChromeMock() {
       onMessage: { addListener: (fn) => listeners.message.push(fn) },
       onInstalled: { addListener: (fn) => listeners.installed.push(fn) },
       onStartup: { addListener: (fn) => listeners.startup.push(fn) },
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          const out = {};
+          for (const key of list) {
+            if (key in store) out[key] = structuredClone(store[key]);
+          }
+          return out;
+        },
+        set: async (values) => {
+          Object.assign(store, structuredClone(values));
+        },
+      },
     },
     scripting: {
       executeScript: async ({ target, files }) => {
@@ -88,7 +104,7 @@ function createChromeMock() {
     },
   };
 
-  return { chrome, listeners, log, state, fail, hold };
+  return { chrome, listeners, log, state, store, fail, hold };
 }
 
 let importCounter = 0;
@@ -101,7 +117,7 @@ async function setup() {
   return mock;
 }
 
-function send(mock, message) {
+function send(mock, message, sender = {}) {
   return new Promise((resolve, reject) => {
     const handler = mock.listeners.message[0];
     if (typeof handler !== 'function') {
@@ -120,7 +136,7 @@ function send(mock, message) {
       clearTimeout(timer);
       resolve(response);
     };
-    const keepChannelOpen = handler(message, {}, done);
+    const keepChannelOpen = handler(message, sender, done);
     if (keepChannelOpen !== true && !settled) {
       clearTimeout(timer);
       reject(new Error(`Listener did not respond synchronously: ${message.type}`));
@@ -851,4 +867,283 @@ test('F5 刷新循环运行中停止：不再继续重载页面，并断开调�
 
   await sleep(350);
   assert.equal(mock.log.commands.length, 1, '停止后不应再执行 Page.reload');
+});
+
+/* --------------------------- 预设快捷键（v1.5） --------------------------- */
+
+const hotkey = (code, key, keyCode) => sanitizeKey({ code, key, keyCode });
+const senderTab1 = { tab: { id: 1 } };
+
+function presetOf(id, name, keys, presetHotkey, repeatCount = 0) {
+  return {
+    id,
+    name,
+    steps: keys.map((key) => ({ key, holdMs: 10, gapMs: 20 })),
+    repeatCount,
+    hotkey: presetHotkey,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+test('预设快捷键：空闲时按 K 启动预设 A（在来源标签页），再按 K 暂停 / 继续，徽标标题带预设名', async () => {
+  const mock = await setup();
+  const K = hotkey('KeyK', 'k', 75);
+  mock.store.presets = [
+    presetOf('p_a', '预设 A', [getPresetKey('KeyX'), getPresetKey('Digit1')], K),
+  ];
+
+  const started = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(started.ok, true);
+  assert.equal(started.state.active, true);
+  assert.equal(started.state.paused, false);
+  assert.equal(started.state.presetId, 'p_a');
+  assert.equal(started.state.presetName, '预设 A');
+  assert.equal(started.state.keyLabel, 'X → 1');
+  assert.equal(started.state.tabId, 1);
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 运行中（预设「预设 A」· 按 Esc 暂停）'), {
+    label: 'preset running title',
+  });
+  await waitFor(() => mock.log.commands.filter((c) => c.method === 'Input.dispatchKeyEvent').length >= 2, {
+    label: 'preset keys dispatched',
+  });
+
+  const paused = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(paused.ok, true);
+  assert.equal(paused.state.active, true);
+  assert.equal(paused.state.paused, true);
+  assert.equal(paused.state.presetId, 'p_a');
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 已暂停（预设「预设 A」· 按 Esc 继续）'), {
+    label: 'preset paused title',
+  });
+  assert.equal((await getState(mock)).paused, true);
+  const pausedCount = (await getState(mock)).count;
+  await sleep(70);
+  assert.equal((await getState(mock)).count, pausedCount, '暂停期间计数冻结');
+
+  const resumed = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state.active, true);
+  assert.equal(resumed.state.paused, false);
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 运行中（预设「预设 A」· 按 Esc 暂停）'), {
+    label: 'preset resumed title',
+  });
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.state.active, false);
+  assert.equal(stopped.state.lastResult.reason, 'user');
+  assert.equal(mock.log.attachCalls.length, 1);
+  assert.equal(mock.log.detach.length, 1);
+});
+
+test('预设快捷键：运行预设 A 时按 J 切换到预设 B（先停止 A 再启动 B）；暂停中按 K 直接切换到 A 运行', async () => {
+  const mock = await setup();
+  const K = hotkey('KeyK', 'k', 75);
+  const J = hotkey('KeyJ', 'j', 74);
+  mock.store.presets = [
+    presetOf('p_a', '预设 A', [getPresetKey('KeyX')], K),
+    presetOf('p_b', '预设 B', [getPresetKey('KeyA'), getPresetKey('Digit1')], J),
+  ];
+
+  const startedA = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(startedA.ok, true);
+  await waitFor(async () => (await getState(mock)).count >= 2, { label: 'preset A running' });
+
+  const switchedB = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1);
+  assert.equal(switchedB.ok, true);
+  assert.equal(switchedB.state.active, true);
+  assert.equal(switchedB.state.paused, false);
+  assert.equal(switchedB.state.presetId, 'p_b');
+  assert.equal(switchedB.state.presetName, '预设 B');
+  assert.equal(switchedB.state.keyLabel, 'A → 1');
+  assert.equal(mock.log.attachCalls.length, 2, '切换预设应重新连接调试器');
+  assert.deepEqual(mock.log.detach, [1], '切换时先断开旧会话的调试器');
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 运行中（预设「预设 B」· 按 Esc 暂停）'), {
+    label: 'preset B running title',
+  });
+  await waitFor(async () => (await getState(mock)).count >= 2, { label: 'preset B running' });
+
+  const pausedB = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1);
+  assert.equal(pausedB.ok, true);
+  assert.equal(pausedB.state.active, true);
+  assert.equal(pausedB.state.paused, true);
+  assert.equal(pausedB.state.presetId, 'p_b');
+
+  // 暂停中按另一个预设快捷键：切换并直接运行
+  const switchedA = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(switchedA.ok, true);
+  assert.equal(switchedA.state.active, true);
+  assert.equal(switchedA.state.paused, false);
+  assert.equal(switchedA.state.presetId, 'p_a');
+  assert.equal(switchedA.state.keyLabel, 'X');
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.state.active, false);
+  assert.equal(stopped.state.lastResult.reason, 'user');
+});
+
+test('预设快捷键：固定轮数预设完成后按快捷键可再次启动；暂停 / 继续键同样作用于预设会话', async () => {
+  const mock = await setup();
+  const J = hotkey('KeyJ', 'j', 74);
+  mock.store.presets = [
+    presetOf('p_b', '预设 B', [getPresetKey('KeyA')], J, 2),
+  ];
+
+  const started = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1);
+  assert.equal(started.ok, true);
+  const idle = await waitForIdle(mock, 'preset B completed');
+  assert.equal(idle.lastResult.reason, 'completed');
+  assert.equal(idle.lastResult.count, 2);
+  assert.equal(idle.lastResult.cycles, 2);
+
+  const again = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1);
+  assert.equal(again.ok, true);
+  assert.equal(again.state.active, true);
+  assert.equal(again.state.presetName, '预设 B');
+
+  const paused = await send(mock, { type: 'TOGGLE_PAUSE' });
+  assert.equal(paused.state.paused, true);
+  assert.equal(paused.state.presetId, 'p_b');
+  await waitFor(() => mock.log.titles.includes('按键连发器 · 已暂停（预设「预设 B」· 按 Esc 继续）'), {
+    label: 'preset B paused by toggle',
+  });
+  const resumed = await send(mock, { type: 'TOGGLE_PAUSE' });
+  assert.equal(resumed.state.paused, false);
+  assert.equal(resumed.state.presetId, 'p_b');
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.state.active, false);
+});
+
+test('预设快捷键：缺失 / 无快捷键 / 与暂停键同键位时忽略；配置与暂停键冲突时返回错误且不连接调试器', async () => {
+  const mock = await setup();
+  const F8 = hotkey('F8', 'F8', 119);
+  const J = hotkey('KeyJ', 'j', 74);
+  mock.store.config = {
+    steps: [{ key: getPresetKey('KeyX'), holdMs: 10, gapMs: 20 }],
+    repeatCount: 0,
+    toggleKey: F8,
+  };
+  mock.store.presets = [
+    presetOf('p_none', '无快捷键', [getPresetKey('KeyA')], null),
+    presetOf('p_same', '与暂停键同键位', [getPresetKey('KeyA')], F8),
+    presetOf('p_bad', '冲突预设', [F8], J),
+  ];
+
+  const missing = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_missing' }, senderTab1);
+  assert.equal(missing.ok, true);
+  assert.equal(missing.ignored, true);
+  assert.equal(missing.state.active, false);
+
+  const noHotkey = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_none' }, senderTab1);
+  assert.equal(noHotkey.ok, true);
+  assert.equal(noHotkey.ignored, true);
+
+  const sameAsToggle = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_same' }, senderTab1);
+  assert.equal(sameAsToggle.ok, true);
+  assert.equal(sameAsToggle.ignored, true);
+
+  const bad = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_bad' }, senderTab1);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /预设「冲突预设」无法启动/);
+  assert.match(bad.error, /暂停 \/ 继续键/);
+  assert.equal(mock.log.attachCalls.length, 0, '校验失败不应连接调试器');
+  assert.equal((await getState(mock)).active, false);
+
+  const invalidMessage = await send(mock, { type: 'PRESET_HOTKEY', presetId: '' }, senderTab1);
+  assert.equal(invalidMessage.ok, true);
+  assert.equal(invalidMessage.ignored, true);
+});
+
+test('预设快捷键：启动过程中按另一个预设快捷键会取消旧启动并启动新预设', async () => {
+  const mock = await setup();
+  const K = hotkey('KeyK', 'k', 75);
+  const J = hotkey('KeyJ', 'j', 74);
+  mock.store.presets = [
+    presetOf('p_a', '预设 A', [getPresetKey('KeyX')], K, 1),
+    presetOf('p_b', '预设 B', [getPresetKey('KeyA')], J, 1),
+  ];
+  let releaseAttach;
+  mock.hold.attach = new Promise((resolve) => {
+    releaseAttach = resolve;
+  });
+
+  const startA = send(mock, {
+    type: 'START',
+    tabId: 1,
+    config: singleSpace(10, 10, 1),
+    presetId: 'p_a',
+    presetName: '预设 A',
+  });
+  await waitFor(() => mock.log.attachCalls.length === 1, { label: 'first attach called' });
+
+  const hotkeyB = send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1);
+  await sleep(20);
+  releaseAttach();
+
+  const canceledA = await startA;
+  assert.equal(canceledA.ok, false);
+  assert.match(canceledA.error, /取消/);
+
+  const startedB = await hotkeyB;
+  assert.equal(startedB.ok, true);
+  assert.equal(startedB.state.active, true);
+  assert.equal(startedB.state.presetId, 'p_b');
+  assert.equal(startedB.state.presetName, '预设 B');
+  assert.equal(mock.log.attachCalls.length, 2);
+
+  const idle = await waitForIdle(mock, 'preset B completed');
+  assert.equal(idle.lastResult.reason, 'completed');
+  assert.equal(idle.lastResult.count, 1);
+});
+
+test('预设快捷键：弹窗触发（无 sender.tab）时在当前活动标签页启动；快速连按按顺序串行处理', async () => {
+  const mock = await setup();
+  const K = hotkey('KeyK', 'k', 75);
+  const J = hotkey('KeyJ', 'j', 74);
+  mock.store.presets = [
+    presetOf('p_a', '预设 A', [getPresetKey('KeyX')], K),
+    presetOf('p_b', '预设 B', [getPresetKey('KeyA')], J),
+  ];
+
+  const fromPopup = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' });
+  assert.equal(fromPopup.ok, true);
+  assert.equal(fromPopup.state.active, true);
+  assert.equal(fromPopup.state.tabId, 1, '没有 sender.tab 时使用当前活动标签页');
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.state.active, false);
+
+  const [first, second] = await Promise.all([
+    send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1),
+    send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_b' }, senderTab1),
+  ]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(second.state.active, true);
+  assert.equal(second.state.presetId, 'p_b', '第二次按键应把 A 切换为 B');
+
+  const stoppedAgain = await send(mock, { type: 'STOP' });
+  assert.equal(stoppedAgain.state.active, false);
+});
+
+test('预设快捷键：弹窗传入的 tabId 优先于 sender.tab（弹窗本身作为标签页打开时也能在目标网页启动）', async () => {
+  const mock = await setup();
+  mock.store.presets = [presetOf('p_a', '预设 A', [getPresetKey('KeyX')], hotkey('KeyK', 'k', 75))];
+
+  // 弹窗作为扩展标签页发送消息时 sender.tab 指向弹窗自己；显式 tabId 应覆盖它
+  const fromPopupTab = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a', tabId: 1 }, { tab: { id: 99 } });
+  assert.equal(fromPopupTab.ok, true);
+  assert.equal(fromPopupTab.state.active, true);
+  assert.equal(fromPopupTab.state.tabId, 1, '应使用弹窗显式传入的 tabId');
+  assert.equal(fromPopupTab.state.presetId, 'p_a');
+
+  const stopped = await send(mock, { type: 'STOP' });
+  assert.equal(stopped.state.active, false);
+
+  // 内容脚本不传 tabId 时仍使用 sender.tab.id
+  const fromContent = await send(mock, { type: 'PRESET_HOTKEY', presetId: 'p_a' }, senderTab1);
+  assert.equal(fromContent.ok, true);
+  assert.equal(fromContent.state.tabId, 1, '未传 tabId 时回退到 sender.tab.id');
+  await send(mock, { type: 'STOP' });
 });
